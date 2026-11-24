@@ -2388,7 +2388,8 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
                     // 盒子（外层是黑底，于是表现为"黑屏且无任何线索"），
                     // 竖屏视频黑屏正是落在这条路径上。详见该文件头注释。
                     child: Container(
-                      foregroundDecoration: Platform.isWindows
+                      foregroundDecoration:
+                          Platform.isWindows && _brightnessValue.value < 1.0
                           ? BoxDecoration(
                               color: Colors.black.withValues(
                                 alpha: 1.0 - _brightnessValue.value,

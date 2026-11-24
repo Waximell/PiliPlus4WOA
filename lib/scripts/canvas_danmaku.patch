@@ -1,0 +1,1292 @@
+diff --git a/lib/base_danmaku_painter.dart b/lib/base_danmaku_painter.dart
+index 05b5d50..71d228b 100644
+--- a/lib/base_danmaku_painter.dart
++++ b/lib/base_danmaku_painter.dart
+@@ -1,26 +1,45 @@
++import 'dart:ui' as ui;
++
+ import 'package:canvas_danmaku/canvas_danmaku.dart';
++import 'package:canvas_danmaku/utils/utils.dart';
++import 'package:flutter/foundation.dart' show ValueListenable;
+ import 'package:material_ui/material_ui.dart';
+ 
+ abstract base class BaseDanmakuPainter extends CustomPainter {
+-  final int length;
+   final double fontSize;
+   final int fontWeight;
+   final double strokeWidth;
+   final bool running;
+-  final int batchThreshold;
+-  final int tick;
+ 
+-  static final Paint _paint = Paint();
++  /// 微秒时钟直接驱动重绘，避免每帧重建组件和绘制器（对齐 Predidit/canvas_danmaku#25）。
++  final ValueListenable<int> frameTime;
++
++  /// 对齐 bggRGjQaUbCoE/canvas_danmaku#19 (435063d0)：消除亚像素采样抖动。
++  static final Paint _paint = Paint()..filterQuality = FilterQuality.low;
++
++  static double snapToPhysicalPixel(double value, double devicePixelRatio) {
++    if (devicePixelRatio <= 0) return value;
++    return (value * devicePixelRatio).roundToDouble() / devicePixelRatio;
++  }
++
++  static Offset snapOffsetToPhysicalPixel(
++    double dx,
++    double dy,
++    double devicePixelRatio,
++  ) {
++    return Offset(
++      snapToPhysicalPixel(dx, devicePixelRatio),
++      snapToPhysicalPixel(dy, devicePixelRatio),
++    );
++  }
+ 
+   const BaseDanmakuPainter({
+-    required this.length,
+     required this.fontSize,
+     required this.fontWeight,
+     required this.strokeWidth,
+     required this.running,
+-    required this.tick,
+-    this.batchThreshold = 10, // 默认值为10，可以自行调整
+-  });
++    required this.frameTime,
++  }) : super(repaint: frameTime);
+ 
+   static void paintImg(
+     Canvas canvas,
+@@ -28,23 +47,44 @@ abstract base class BaseDanmakuPainter extends CustomPainter {
+     double dx,
+     double dy,
+   ) {
+-    final img = item.image!;
+-    if (img.width == item.width.ceil()) {
+-      canvas.drawImage(img, Offset(dx, dy), _paint);
++    paintImage(
++      canvas,
++      item.image!,
++      dx,
++      dy,
++      item.width,
++      item.height,
++      _paint,
++    );
++  }
++
++  static void paintImage(
++    Canvas canvas,
++    ui.Image image,
++    double dx,
++    double dy,
++    double width,
++    double height,
++    Paint paint,
++  ) {
++    final dpr = DmUtils.devicePixelRatio;
++    final offset = snapOffsetToPhysicalPixel(dx, dy, dpr);
++    if (image.width == width.ceil()) {
++      canvas.drawImage(image, offset, paint);
+     } else {
+       final src =
+-          Rect.fromLTWH(0, 0, img.width.toDouble(), img.height.toDouble());
+-      final dst = Rect.fromLTWH(dx, dy, item.width, item.height);
+-      canvas.drawImageRect(img, src, dst, _paint);
++          Rect.fromLTWH(0, 0, image.width.toDouble(), image.height.toDouble());
++      final dst = Rect.fromLTWH(offset.dx, offset.dy, width, height);
++      canvas.drawImageRect(image, src, dst, paint);
+     }
+   }
+ 
+   @override
+   bool shouldRepaint(covariant BaseDanmakuPainter oldDelegate) {
+-    return (running && length != 0) ||
+-        oldDelegate.length != length ||
++    return oldDelegate.running != running ||
+         oldDelegate.fontSize != fontSize ||
+         oldDelegate.fontWeight != fontWeight ||
+-        oldDelegate.strokeWidth != strokeWidth;
++        oldDelegate.strokeWidth != strokeWidth ||
++        oldDelegate.frameTime != frameTime;
+   }
+ }
+diff --git a/lib/danmaku_screen.dart b/lib/danmaku_screen.dart
+index 2232b5e..f3350ca 100644
+--- a/lib/danmaku_screen.dart
++++ b/lib/danmaku_screen.dart
+@@ -1,3 +1,4 @@
++import 'dart:collection';
+ import 'dart:math';
+ 
+ import 'package:canvas_danmaku/danmaku_controller.dart';
+@@ -41,6 +42,10 @@ class _DanmakuScreenState<T> extends State<DanmakuScreen<T>>
+   /// 滚动弹幕
+   final _scrollDanmakuItems = <List<DanmakuItem<T>>>[];
+ 
++  /// 分帧处理栅格化和资源释放，避免单帧耗时尖峰（对齐 Predidit/canvas_danmaku#19）。
++  final _pendingRasterItems = Queue<DanmakuItem<T>>();
++  final _pendingDisposeItems = Queue<DanmakuItem<T>>();
++
+   /// 静态弹幕
+   final _staticDanmakuItems = ListValueNotifier(<DanmakuItem<T>?>[]);
+ 
+@@ -58,14 +63,19 @@ class _DanmakuScreenState<T> extends State<DanmakuScreen<T>>
+   /// 弹幕轨道数
+   int _trackCount = 0;
+ 
+-  /// 滚动弹幕速度或时间，负号表示速度
++  /// 滚动弹幕速度（像素/微秒，负值）或总时长（微秒，正值）
+   double _scrollVelocityOrDuration = 0;
+ 
+   late final _random = Random();
+ 
+   late final Ticker _ticker;
+   late final ValueNotifier<int> _notifier;
++  late final ValueNotifier<int> _painterRevision;
+   late int _lastTick = 0;
++  int _staticPaintRevision = 0;
++
++  static const int _maxRasterizePerFrame = 2;
++  static const int _maxDisposePerFrame = 8;
+ 
+   /// 运行状态
+   bool _running = true;
+@@ -75,7 +85,7 @@ class _DanmakuScreenState<T> extends State<DanmakuScreen<T>>
+     super.initState();
+     _option = widget.option;
+     if (!_option.scrollFixedVelocity) {
+-      _scrollVelocityOrDuration = _option.durationInMilliseconds;
++      _scrollVelocityOrDuration = _option.durationInMicroseconds;
+     }
+     DmUtils.updateSelfSendPaint(_option.strokeWidth);
+ 
+@@ -83,6 +93,7 @@ class _DanmakuScreenState<T> extends State<DanmakuScreen<T>>
+ 
+     _ticker = createTicker(_tick);
+     _notifier = ValueNotifier(0);
++    _painterRevision = ValueNotifier(0);
+ 
+     widget.createdController(DanmakuController<T>(
+       addDanmaku: _addDanmaku,
+@@ -110,28 +121,47 @@ class _DanmakuScreenState<T> extends State<DanmakuScreen<T>>
+ 
+     final devicePixelRatio = MediaQuery.devicePixelRatioOf(context);
+     DmUtils.devicePixelRatio = devicePixelRatio;
+-    if (devicePixelRatio > this.devicePixelRatio) {
++    if (devicePixelRatio != this.devicePixelRatio) {
++      this.devicePixelRatio = devicePixelRatio;
+       for (var i in _scrollDanmakuItems) {
+         for (var e in i) {
+-          e.dispose();
++          _disposeImageNow(e);
++          _enqueueRaster(e);
+         }
+       }
+       for (var e in _staticDanmakuItems.value) {
+-        e?.dispose();
++        if (e != null) {
++          _disposeImageNow(e);
++          _enqueueRaster(e);
++        }
+       }
+       for (var item in _specialDanmakuItems) {
+-        item.dispose();
++        _disposeImageNow(item);
++        _enqueueRaster(item);
++      }
++      if (!_ticker.isActive) {
++        _drainRasterQueue(
++          limit: _pendingRasterItems.length,
++          notifyStatic: false,
++        );
+       }
+-      this.devicePixelRatio = devicePixelRatio;
+     }
+   }
+ 
+   int _time = 0;
+   void _tick(Duration elapsed) {
+-    _notifier.value = elapsed.inMilliseconds + _lastTick;
++    _drainRasterQueue();
++    _drainDisposeQueue();
++    final time = elapsed.inMicroseconds + _lastTick;
++    if (time == _notifier.value) {
++      // 首帧和空闲后重启时，时间可能不变，但新增弹幕仍需绘制。
++      _notifier.refresh();
++    } else {
++      _notifier.value = time;
++    }
+     if (_time++ > 10) {
+       _time = 0;
+-      _lazyTick(_notifier.value);
++      _lazyTick(time);
+     }
+   }
+ 
+@@ -151,7 +181,14 @@ class _DanmakuScreenState<T> extends State<DanmakuScreen<T>>
+     _running = false;
+     _ticker.dispose();
+     _clearDanmakus();
++    while (_pendingDisposeItems.isNotEmpty) {
++      _pendingDisposeItems.removeFirst()
++        ..disposeQueued = false
++        ..dispose();
++    }
++    _pendingRasterItems.clear();
+     _notifier.dispose();
++    _painterRevision.dispose();
+     _staticDanmakuItems.dispose();
+     super.dispose();
+   }
+@@ -161,6 +198,10 @@ class _DanmakuScreenState<T> extends State<DanmakuScreen<T>>
+     bool Function(int, double) canAdd, {
+     bool scroll = false,
+   }) {
++    if (_trackCount <= 0) {
++      return false;
++    }
++
+     bool added = false;
+ 
+     final paragraph = DmUtils.generateParagraph(
+@@ -169,67 +210,71 @@ class _DanmakuScreenState<T> extends State<DanmakuScreen<T>>
+       fontWeight: _option.fontWeight,
+     );
+ 
+-    final danmakuWidth = (content.selfSend
+-            ? paragraph.maxIntrinsicWidth + 4
+-            : paragraph.maxIntrinsicWidth) +
+-        _option.strokeWidth;
+-    final danmakuHeight = paragraph.height + _option.strokeWidth;
++    try {
++      final danmakuWidth = (content.selfSend
++              ? paragraph.maxIntrinsicWidth + 4
++              : paragraph.maxIntrinsicWidth) +
++          _option.strokeWidth;
++      final danmakuHeight = paragraph.height + _option.strokeWidth;
++
++      if (!scroll &&
++          content.type != DanmakuItemType.scroll &&
++          _option.static2Scroll &&
++          danmakuWidth > _viewWidth) {
++        return false;
++      }
+ 
+-    if (!scroll &&
+-        content.type != DanmakuItemType.scroll &&
+-        _option.static2Scroll &&
+-        danmakuWidth > _viewWidth) {
+-      return false;
+-    }
++      DanmakuItem<T> getItem() => _enqueueRaster(DanmakuItem<T>(
++            xPosition: _viewWidth,
++            width: danmakuWidth,
++            height: danmakuHeight,
++            content: content,
++          ));
+ 
+-    DanmakuItem<T> getItem() => DanmakuItem<T>(
+-        xPosition: _viewWidth,
+-        width: danmakuWidth,
+-        height: danmakuHeight,
+-        content: content,
+-        image: DmUtils.recordDanmakuImage(
+-          contentParagraph: paragraph,
+-          content: content,
+-          fontSize: _option.fontSize,
+-          fontWeight: _option.fontWeight,
+-          strokeWidth: _option.strokeWidth,
+-        ));
+-
+-    for (var i = 0; i < _trackCount; i++) {
+-      final index =
+-          content.type == DanmakuItemType.bottom ? _trackCount - 1 - i : i;
+-
+-      if (added = canAdd(index, danmakuWidth)) {
+-        final item = getItem();
+-        if (content.type == DanmakuItemType.scroll || scroll) {
+-          _scrollDanmakuItems[index].add(item);
+-        } else {
+-          _staticDanmakuItems.value[index] = item;
+-          if (_running) {
+-            _staticDanmakuItems.refresh();
++      for (var i = 0; i < _trackCount; i++) {
++        final index =
++            content.type == DanmakuItemType.bottom ? _trackCount - 1 - i : i;
++
++        if (added = canAdd(index, danmakuWidth)) {
++          final item = getItem();
++          if (content.type == DanmakuItemType.scroll || scroll) {
++            _scrollDanmakuItems[index].add(item);
++          } else {
++            _staticDanmakuItems.value[index] = item;
++            if (_running) {
++              _staticDanmakuItems.refresh();
++            }
+           }
++          break;
+         }
+-        break;
+       }
+-    }
+ 
+-    if (added) {
+-      if (_running && !_ticker.isActive) {
+-        _ticker.start();
++      if (!added) {
++        if (content.selfSend) {
++          _scrollDanmakuItems[0].add(getItem());
++          added = true;
++        } else if ((content.type == DanmakuItemType.scroll || scroll) &&
++            _option.massiveMode) {
++          _scrollDanmakuItems[_random.nextInt(_trackCount)].add(getItem());
++          added = true;
++        }
+       }
+-    } else {
+-      if (content.selfSend) {
+-        _scrollDanmakuItems[0].add(getItem());
+-        added = true;
+-      } else if ((content.type == DanmakuItemType.scroll || scroll) &&
+-          _option.massiveMode) {
+-        _scrollDanmakuItems[_random.nextInt(_trackCount)].add(getItem());
+-        added = true;
++
++      if (added) {
++        if (_running) {
++          if (!_ticker.isActive) {
++            _ticker.start();
++          }
++        } else {
++          _drainRasterQueue(limit: _pendingRasterItems.length);
++          _notifier.refresh();
++        }
+       }
+-    }
+ 
+-    paragraph.dispose();
+-    return added;
++      return added;
++    } finally {
++      paragraph.dispose();
++    }
+   }
+ 
+   /// 添加弹幕
+@@ -257,18 +302,15 @@ class _DanmakuScreenState<T> extends State<DanmakuScreen<T>>
+         if (_option.hideSpecial) return false;
+         added = true;
+         _specialDanmakuItems.add(
+-          DanmakuItem<T>(
+-              width: 0,
+-              height: 0,
+-              content: content,
+-              image: DmUtils.recordSpecialDanmakuImg(
+-                content: content as SpecialDanmakuContentItem,
+-                fontWeight: _option.fontWeight,
+-                strokeWidth: _option.strokeWidth,
+-              )),
++          _enqueueRaster(DanmakuItem<T>(width: 0, height: 0, content: content)),
+         );
+-        if (_running && !_ticker.isActive) {
+-          _ticker.start();
++        if (_running) {
++          if (!_ticker.isActive) {
++            _ticker.start();
++          }
++        } else {
++          _drainRasterQueue(limit: _pendingRasterItems.length);
++          _notifier.refresh();
+         }
+         break;
+     }
+@@ -283,13 +325,18 @@ class _DanmakuScreenState<T> extends State<DanmakuScreen<T>>
+       _lastTick = _notifier.value;
+       _ticker.stop();
+     }
++    _painterRevision.value++;
+   }
+ 
+   /// 恢复
+   void _resume() {
+     if (!mounted) return;
+     _running = true;
+-    if (!_isEmpty && !_ticker.isActive) {
++    _painterRevision.value++;
++    if ((!_isEmpty ||
++            _pendingRasterItems.isNotEmpty ||
++            _pendingDisposeItems.isNotEmpty) &&
++        !_ticker.isActive) {
+       _ticker.start();
+     }
+     _staticDanmakuItems.refresh();
+@@ -300,40 +347,32 @@ class _DanmakuScreenState<T> extends State<DanmakuScreen<T>>
+     if (!mounted) return;
+     _clearDanmakus();
+     if (_ticker.isActive) {
+-      // SchedulerBinding.instance.addPostFrameCallback(
+-      //   (_) => _ticker.stop(),
+-      // );
++      return;
+     } else {
++      _drainDisposeQueue(limit: _pendingDisposeItems.length);
+       _notifier.refresh();
+     }
+   }
+ 
+   /// 更新弹幕设置
+   void _updateOption(DanmakuOption option) {
+-    if (option.durationInMilliseconds != _option.durationInMilliseconds ||
++    if (option.durationInMicroseconds != _option.durationInMicroseconds ||
+         option.scrollFixedVelocity != _option.scrollFixedVelocity) {
+       _scrollVelocityOrDuration = option.scrollFixedVelocity
+-          ? -_viewWidth / option.durationInMilliseconds
+-          : option.durationInMilliseconds;
++          ? -_viewWidth / option.durationInMicroseconds
++          : option.durationInMicroseconds;
+     }
+ 
+     final lineHeightChanged = option.lineHeight != _option.lineHeight;
+-    if (lineHeightChanged) {
+-      _option = option;
+-      _danmakuHeight = _textPainter.height;
+-      _calcTracks();
+-      return;
+-    }
+-
+     final fontSizeChanged = option.fontSize != _option.fontSize;
+ 
+     final clearScroll = option.hideScroll && !_option.hideScroll;
+ 
+-    final clearParagraph = fontSizeChanged ||
++    final clearRasterCache = fontSizeChanged ||
+         option.fontWeight != _option.fontWeight ||
+         option.strokeWidth != _option.strokeWidth;
+ 
+-    final needRestart = _ticker.isActive && clearScroll && clearParagraph;
++    final needRestart = _ticker.isActive && clearScroll && clearRasterCache;
+     if (needRestart) {
+       _lastTick = _notifier.value;
+       _ticker.stop();
+@@ -343,7 +382,7 @@ class _DanmakuScreenState<T> extends State<DanmakuScreen<T>>
+     if (clearScroll) {
+       for (var i in _scrollDanmakuItems) {
+         for (var e in i) {
+-          e.dispose();
++          _disposeLater(e);
+         }
+         i.clear();
+       }
+@@ -352,47 +391,66 @@ class _DanmakuScreenState<T> extends State<DanmakuScreen<T>>
+     final clearTop = option.hideTop && !_option.hideTop;
+     final clearBottom = option.hideBottom && !_option.hideBottom;
+     if (clearTop || clearBottom) {
+-      _staticDanmakuItems.removeWhere((e) => e.needRemove(
++      _staticDanmakuItems.removeWhere((e) {
++        final needRemove =
+             (clearTop && e.content.type == DanmakuItemType.top) ||
+-                (clearBottom && e.content.type == DanmakuItemType.bottom),
+-          ));
++                (clearBottom && e.content.type == DanmakuItemType.bottom);
++        if (needRemove) {
++          _disposeLater(e);
++        }
++        return needRemove;
++      });
+     }
+     if (option.hideSpecial && !_option.hideSpecial) {
+       for (var e in _specialDanmakuItems) {
+-        e.dispose();
++        _disposeLater(e);
+       }
+       _specialDanmakuItems.clear();
+     }
+ 
+-    /// 清理已经存在的 Paragraph 缓存
+-    if (clearParagraph) {
+-      DmUtils.updateSelfSendPaint(_option.strokeWidth);
++    /// 清理已经存在的栅格化缓存并重新入队分帧生成
++    if (clearRasterCache) {
++      DmUtils.updateSelfSendPaint(option.strokeWidth);
+       for (var i in _scrollDanmakuItems) {
+         for (var e in i) {
+-          e.dispose();
++          _disposeImageNow(e);
++          _enqueueRaster(e);
+         }
+       }
+       for (var e in _staticDanmakuItems.value) {
+-        e?.dispose();
++        if (e != null) {
++          _disposeImageNow(e);
++          _enqueueRaster(e);
++        }
+       }
+       for (var item in _specialDanmakuItems) {
+-        item.dispose();
++        _disposeImageNow(item);
++        _enqueueRaster(item);
+       }
+     }
+ 
+     final areaChanged = option.area != _option.area;
+     final safeAreaChanged = option.safeArea != _option.safeArea;
+     _option = option;
+-    if (fontSizeChanged) {
++    if (fontSizeChanged || lineHeightChanged) {
+       _danmakuHeight = _textPainter.height;
+     }
+-    if (fontSizeChanged || areaChanged || safeAreaChanged) {
++    if (fontSizeChanged ||
++        lineHeightChanged ||
++        areaChanged ||
++        safeAreaChanged) {
+       _calcTracks();
+     }
+ 
++    _painterRevision.value++;
++
+     if (needRestart) {
+       _ticker.start();
+     } else {
++      if (!_ticker.isActive) {
++        _drainRasterQueue(limit: _pendingRasterItems.length);
++        _drainDisposeQueue(limit: _pendingDisposeItems.length);
++      }
+       _notifier.refresh();
+       _staticDanmakuItems.refresh();
+     }
+@@ -401,20 +459,20 @@ class _DanmakuScreenState<T> extends State<DanmakuScreen<T>>
+   void _clearDanmakus() {
+     for (var i in _scrollDanmakuItems) {
+       for (var e in i) {
+-        e.dispose();
++        _disposeLater(e);
+       }
+       i.clear();
+     }
+     for (int i = 0; i < _trackCount; i++) {
+       final item = _staticDanmakuItems[i];
+       if (item != null) {
+-        item.dispose();
++        _disposeLater(item);
+         _staticDanmakuItems[i] = null;
+       }
+     }
+     _staticDanmakuItems.refresh();
+     for (var e in _specialDanmakuItems) {
+-      e.dispose();
++      _disposeLater(e);
+     }
+     _specialDanmakuItems.clear();
+   }
+@@ -422,13 +480,13 @@ class _DanmakuScreenState<T> extends State<DanmakuScreen<T>>
+   /// 确定滚动弹幕是否可以添加
+   bool _scrollCanAddToTrack(int index, double newDanmakuWidth) {
+     final item = _scrollDanmakuItems[index].lastOrNull;
+-    if (item == null) return true;
++    if (item == null || item.expired) return true;
+     // 首先保证进入屏幕时不发生重叠
+     final right = item.xPosition + item.width;
+     if (_viewWidth < right) {
+       return false;
+     }
+-    // 其次保证知道移出屏幕前不与速度慢的弹幕(弹幕宽度较小)发生重叠
++    // 其次保证直到移出屏幕前不与速度慢的弹幕(弹幕宽度较小)发生重叠
+     if (!_option.scrollFixedVelocity && item.width < newDanmakuWidth) {
+       // (1 - ((_viewWidth - item.xPosition) / (item.width + _viewWidth))) > ((_viewWidth) / (_viewWidth + newDanmakuWidth))
+       if (right * newDanmakuWidth >
+@@ -448,24 +506,45 @@ class _DanmakuScreenState<T> extends State<DanmakuScreen<T>>
+   void _lazyTick(int tick) {
+     // 移除屏幕外滚动弹幕
+     for (var i in _scrollDanmakuItems) {
+-      i.removeWhereUnsafe((item) => item.needRemove(item.expired ||
+-          // `paint()` is skipped when `opacity` is `0`, `expired` is always `false`
+-          (!item.suspend &&
+-              item.drawTick != null &&
+-              (tick - item.drawTick!) >= _option.durationInMilliseconds)));
++      i.removeWhereUnsafe((item) {
++        final shouldRemove = item.expired ||
++            // `paint()` is skipped when `opacity` is `0`, `expired` is always `false`
++            (!item.suspend &&
++                item.drawTick != null &&
++                (tick - item.drawTick!) >= _option.durationInMicroseconds);
++        if (shouldRemove) {
++          _disposeLater(item);
++        }
++        return shouldRemove;
++      });
+     }
+     // 移除静态弹幕
+-    _staticDanmakuItems.removeWhere((item) => item.needRemove(!item.suspend &&
+-        item.drawTick != null &&
+-        (tick - item.drawTick!) >= _option.staticDurationInMilliseconds));
++    _staticDanmakuItems.removeWhere((item) {
++      final shouldRemove = !item.suspend &&
++          item.drawTick != null &&
++          (tick - item.drawTick!) >= _option.staticDurationInMicroseconds;
++      if (shouldRemove) {
++        _disposeLater(item);
++      }
++      return shouldRemove;
++    });
+     // 移除高级弹幕
+-    _specialDanmakuItems.removeWhereUnsafe((item) => item.needRemove(
+-        item.expired ||
+-            (item.drawTick != null &&
+-                (tick - item.drawTick!) >=
+-                    (item.content as SpecialDanmakuContentItem).duration)));
+-    // 暂停动画
+-    if (_isEmpty && _ticker.isActive) {
++    _specialDanmakuItems.removeWhereUnsafe((item) {
++      final shouldRemove = item.expired ||
++          (item.drawTick != null &&
++              (tick - item.drawTick!) >=
++                  (item.content as SpecialDanmakuContentItem)
++                      .durationInMicroseconds);
++      if (shouldRemove) {
++        _disposeLater(item);
++      }
++      return shouldRemove;
++    });
++    // 没有待绘制和待释放内容时停止动画
++    if (_isEmpty &&
++        _pendingRasterItems.isEmpty &&
++        _pendingDisposeItems.isEmpty &&
++        _ticker.isActive) {
+       _lastTick = tick;
+       _ticker.stop();
+     }
+@@ -473,18 +552,109 @@ class _DanmakuScreenState<T> extends State<DanmakuScreen<T>>
+ 
+   void _calcTracks() {
+     final area = _viewHeight * _option.area;
+-    int newTrackCount = area ~/ _danmakuHeight;
++    int newTrackCount = _danmakuHeight > 0 ? max(0, area ~/ _danmakuHeight) : 0;
+ 
+     /// 为字幕留出余量
+     if (_option.safeArea && _option.area == 1.0) {
+-      newTrackCount--;
++      newTrackCount = max(0, newTrackCount - 1);
+     }
+     if (newTrackCount != _trackCount) {
+-      // 丢弃超出屏幕范围的弹幕
++      // 释放超出新轨道范围的弹幕纹理，防止进入小窗/PiP 时显存泄漏
++      if (newTrackCount < _trackCount) {
++        for (int i = newTrackCount; i < _trackCount; i++) {
++          final staticItem = _staticDanmakuItems.value[i];
++          if (staticItem != null) {
++            _disposeLater(staticItem);
++          }
++          for (final scrollItem in _scrollDanmakuItems[i]) {
++            _disposeLater(scrollItem);
++          }
++        }
++      }
+       _staticDanmakuItems.value.length = newTrackCount;
+       _scrollDanmakuItems.changeLength(newTrackCount);
+       _trackCount = newTrackCount;
++      if (!_ticker.isActive && _pendingDisposeItems.isNotEmpty) {
++        _drainDisposeQueue(limit: _pendingDisposeItems.length);
++      }
++    }
++  }
++
++  DanmakuItem<T> _enqueueRaster(DanmakuItem<T> item) {
++    if (!item.rasterQueued && item.image == null) {
++      item.rasterQueued = true;
++      _pendingRasterItems.add(item);
+     }
++    return item;
++  }
++
++  void _drainRasterQueue({
++    int limit = _maxRasterizePerFrame,
++    bool notifyStatic = true,
++  }) {
++    var remaining = limit;
++    var refreshStatic = false;
++    while (remaining > 0 && _pendingRasterItems.isNotEmpty) {
++      final item = _pendingRasterItems.removeFirst();
++      item.rasterQueued = false;
++      if (item.expired || item.disposeQueued || item.image != null) {
++        continue;
++      }
++      remaining--;
++      _rasterizeItem(item);
++      if (item.content.type == DanmakuItemType.top ||
++          item.content.type == DanmakuItemType.bottom) {
++        refreshStatic = true;
++      }
++    }
++    if (refreshStatic) {
++      _staticPaintRevision++;
++      if (notifyStatic) {
++        _staticDanmakuItems.refresh();
++      }
++    }
++  }
++
++  void _rasterizeItem(DanmakuItem<T> item) {
++    final content = item.content;
++    if (content is SpecialDanmakuContentItem<T>) {
++      item.image = DmUtils.recordSpecialDanmakuImg(
++        content: content,
++        fontWeight: _option.fontWeight,
++        strokeWidth: _option.strokeWidth,
++      );
++    } else {
++      item.drawParagraphIfNeeded(
++        _option.fontSize,
++        _option.fontWeight,
++        _option.strokeWidth,
++      );
++    }
++  }
++
++  void _disposeLater(DanmakuItem<T> item) {
++    item.expired = true;
++    if (!item.disposeQueued) {
++      item.disposeQueued = true;
++      _pendingDisposeItems.add(item);
++    }
++  }
++
++  void _drainDisposeQueue({int limit = _maxDisposePerFrame}) {
++    var remaining = limit;
++    while (remaining > 0 && _pendingDisposeItems.isNotEmpty) {
++      final item = _pendingDisposeItems.removeFirst();
++      item
++        ..disposeQueued = false
++        ..dispose();
++      remaining--;
++    }
++  }
++
++  void _disposeImageNow(DanmakuItem<T> item) {
++    item
++      ..image?.dispose()
++      ..image = null;
+   }
+ 
+   @override
+@@ -502,7 +672,7 @@ class _DanmakuScreenState<T> extends State<DanmakuScreen<T>>
+       _viewWidth = viewWidth;
+       if (_option.scrollFixedVelocity) {
+         _scrollVelocityOrDuration =
+-            -_viewWidth / _option.durationInMilliseconds;
++            -_viewWidth / _option.durationInMicroseconds;
+       }
+     }
+     if (_viewHeight != viewHeight) {
+@@ -518,21 +688,19 @@ class _DanmakuScreenState<T> extends State<DanmakuScreen<T>>
+         children: [
+           RepaintBoundary.wrap(
+             ValueListenableBuilder(
+-              valueListenable: _notifier,
++              valueListenable: _painterRevision,
+               builder: (context, value, child) {
+                 return CustomPaint(
+                   willChange: _running,
+                   painter: ScrollDanmakuPainter(
+-                    length: _scrollDanmakuItems.fold<int>(
+-                        0, (p, n) => p + n.length),
+                     trackHeight: _danmakuHeight,
+                     danmakuItems: _scrollDanmakuItems,
+-                    durationInMilliseconds: _scrollVelocityOrDuration,
++                    durationInMicroseconds: _scrollVelocityOrDuration,
+                     fontSize: _option.fontSize,
+                     fontWeight: _option.fontWeight,
+                     strokeWidth: _option.strokeWidth,
+                     running: _running,
+-                    tick: value,
++                    frameTime: _notifier,
+                   ),
+                   size: widget.size,
+                 );
+@@ -549,11 +717,10 @@ class _DanmakuScreenState<T> extends State<DanmakuScreen<T>>
+                     count: value.nonNulls.length,
+                     trackHeight: _danmakuHeight,
+                     danmakuItems: value,
+-                    staticDurationInMilliseconds:
+-                        _option.staticDurationInMilliseconds,
+                     fontSize: _option.fontSize,
+                     fontWeight: _option.fontWeight,
+                     strokeWidth: _option.strokeWidth,
++                    paintRevision: _staticPaintRevision,
+                     tick: _notifier.value,
+                   ),
+                   size: widget.size,
+@@ -564,18 +731,17 @@ class _DanmakuScreenState<T> extends State<DanmakuScreen<T>>
+           ),
+           RepaintBoundary.wrap(
+             ValueListenableBuilder(
+-              valueListenable: _notifier, // 与滚动弹幕共用控制器
++              valueListenable: _painterRevision,
+               builder: (context, value, child) {
+                 return CustomPaint(
+                   willChange: _running,
+                   painter: SpecialDanmakuPainter(
+-                    length: _specialDanmakuItems.length,
+                     danmakuItems: _specialDanmakuItems,
+                     fontSize: _option.fontSize,
+                     fontWeight: _option.fontWeight,
+                     strokeWidth: _option.strokeWidth,
+                     running: _running,
+-                    tick: value,
++                    frameTime: _notifier,
+                   ),
+                   size: widget.size,
+                 );
+@@ -589,9 +755,12 @@ class _DanmakuScreenState<T> extends State<DanmakuScreen<T>>
+   }
+ 
+   Iterable<(double, DanmakuItem<T>)> findDanmaku(Offset position) sync* {
++    if (_danmakuHeight <= 0 || _trackCount <= 0) {
++      return;
++    }
+     final index = position.dy ~/ _danmakuHeight;
+ 
+-    if (index >= _trackCount) {
++    if (index < 0 || index >= _trackCount) {
+       return;
+     }
+ 
+@@ -613,9 +782,12 @@ class _DanmakuScreenState<T> extends State<DanmakuScreen<T>>
+   }
+ 
+   (double, DanmakuItem<T>)? findSingleDanmaku(Offset position) {
++    if (_danmakuHeight <= 0 || _trackCount <= 0) {
++      return null;
++    }
+     final index = position.dy ~/ _danmakuHeight;
+ 
+-    if (index >= _trackCount) {
++    if (index < 0 || index >= _trackCount) {
+       return null;
+     }
+ 
+diff --git a/lib/models/danmaku_content_item.dart b/lib/models/danmaku_content_item.dart
+index bf7d51c..7b6bd31 100644
+--- a/lib/models/danmaku_content_item.dart
++++ b/lib/models/danmaku_content_item.dart
+@@ -44,6 +44,7 @@ class DanmakuContentItem<T> {
+ 
+ class SpecialDanmakuContentItem<T> extends DanmakuContentItem<T> {
+   final int duration;
++  int get durationInMicroseconds => duration * 1000;
+ 
+   final double fontSize; // 从弹幕内容外解析
+   final bool hasStroke;
+@@ -52,7 +53,9 @@ class SpecialDanmakuContentItem<T> extends DanmakuContentItem<T> {
+   final Tween<double> translateXTween; // 相对坐标
+   final Tween<double> translateYTween; // 相对坐标
+   final int translationDuration;
++  int get translationDurationInMicroseconds => translationDuration * 1000;
+   final int translationStartDelay;
++  int get translationStartDelayInMicroseconds => translationStartDelay * 1000;
+ 
+   final double rotateZ;
+   final Matrix4? matrix;
+diff --git a/lib/models/danmaku_item.dart b/lib/models/danmaku_item.dart
+index 197ca2d..a476d30 100644
+--- a/lib/models/danmaku_item.dart
++++ b/lib/models/danmaku_item.dart
+@@ -22,6 +22,10 @@ class DanmakuItem<T> {
+   /// 弹幕布局缓存
+   ui.Image? image;
+ 
++  bool rasterQueued = false;
++
++  bool disposeQueued = false;
++
+   bool expired = false;
+ 
+   bool suspend = false;
+diff --git a/lib/models/danmaku_option.dart b/lib/models/danmaku_option.dart
+index 14adb85..7eb0e03 100644
+--- a/lib/models/danmaku_option.dart
++++ b/lib/models/danmaku_option.dart
+@@ -15,11 +15,15 @@ class DanmakuOption {
+ 
+   final double durationInMilliseconds;
+ 
++  final double durationInMicroseconds;
++
+   /// 静态弹幕运行时间，秒
+   final double staticDuration;
+ 
+   final double staticDurationInMilliseconds;
+ 
++  final double staticDurationInMicroseconds;
++
+   /// 隐藏顶部弹幕
+   final bool hideTop;
+ 
+@@ -74,7 +78,9 @@ class DanmakuOption {
+     this.safeArea = true,
+     this.lineHeight = 1.6,
+   })  : durationInMilliseconds = duration * 1000,
+-        staticDurationInMilliseconds = staticDuration * 1000;
++        durationInMicroseconds = duration * 1000000,
++        staticDurationInMilliseconds = staticDuration * 1000,
++        staticDurationInMicroseconds = staticDuration * 1000000;
+ 
+   DanmakuOption copyWith({
+     double? fontSize,
+diff --git a/lib/scroll_danmaku_painter.dart b/lib/scroll_danmaku_painter.dart
+index b050b70..939d2eb 100644
+--- a/lib/scroll_danmaku_painter.dart
++++ b/lib/scroll_danmaku_painter.dart
+@@ -7,36 +7,24 @@ import 'package:material_ui/material_ui.dart';
+ final class ScrollDanmakuPainter extends BaseDanmakuPainter {
+   final double trackHeight;
+   final List<List<DanmakuItem>> danmakuItems;
+-  final double durationInMilliseconds;
++  final double durationInMicroseconds;
+ 
+   const ScrollDanmakuPainter({
+-    required super.length,
+     required this.trackHeight,
+     required this.danmakuItems,
+-    required this.durationInMilliseconds,
++    required this.durationInMicroseconds,
+     required super.fontSize,
+     required super.fontWeight,
+     required super.strokeWidth,
+     required super.running,
+-    required super.tick,
+-    super.batchThreshold,
++    required super.frameTime,
+   });
+ 
+   @override
+   void paint(ui.Canvas canvas, ui.Size size) {
+-    final ui.PictureRecorder? pictureRecorder;
+-    final Canvas pictureCanvas;
+-
+-    if (length > batchThreshold) {
+-      pictureRecorder = ui.PictureRecorder();
+-      pictureCanvas = Canvas(pictureRecorder);
+-    } else {
+-      pictureRecorder = null;
+-      pictureCanvas = canvas;
+-    }
+-
+     DanmakuItem? suspend;
+     int suspendIndex = 0;
++    final time = frameTime.value;
+     for (int index = 0; index < danmakuItems.length; index++) {
+       for (var i in danmakuItems[index]) {
+         if (i.expired) continue;
+@@ -47,18 +35,12 @@ final class ScrollDanmakuPainter extends BaseDanmakuPainter {
+           continue;
+         }
+ 
+-        paintDanmaku(pictureCanvas, size, i, index * trackHeight);
++        paintDanmaku(canvas, size, i, index * trackHeight, time);
+       }
+     }
+ 
+     if (suspend case final suspend?) {
+-      paintDanmaku(pictureCanvas, size, suspend, suspendIndex * trackHeight);
+-    }
+-
+-    if (pictureRecorder != null) {
+-      final ui.Picture picture = pictureRecorder.endRecording();
+-      canvas.drawPicture(picture);
+-      picture.dispose();
++      paintDanmaku(canvas, size, suspend, suspendIndex * trackHeight, time);
+     }
+   }
+ 
+@@ -67,27 +49,23 @@ final class ScrollDanmakuPainter extends BaseDanmakuPainter {
+     ui.Size size,
+     DanmakuItem item,
+     double yPos,
++    int time,
+   ) {
+-    item.drawParagraphIfNeeded(
+-      fontSize,
+-      fontWeight,
+-      strokeWidth,
+-    );
+     if (!item.suspend) {
+       final startPosition = size.width;
+       final endPosition = -item.width;
+ 
+       if (item.drawTick == null) {
+         item
+-          ..drawTick = tick
++          ..drawTick = time
+           ..xPosition = startPosition;
+-      } else {
+-        if (durationInMilliseconds.isNegative) {
+-          item.xPosition += (tick - item.drawTick!) * durationInMilliseconds;
++      } else if (running) {
++        if (durationInMicroseconds.isNegative) {
++          item.xPosition += (time - item.drawTick!) * durationInMicroseconds;
+         } else {
+           final distance = startPosition - endPosition;
+           item.xPosition +=
+-              ((item.drawTick! - tick) / durationInMilliseconds) * distance;
++              ((item.drawTick! - time) / durationInMicroseconds) * distance;
+         }
+       }
+ 
+@@ -97,13 +75,22 @@ final class ScrollDanmakuPainter extends BaseDanmakuPainter {
+       }
+     }
+ 
++    item.drawTick = time;
++
++    if (item.image == null) return;
++
+     BaseDanmakuPainter.paintImg(
+       canvas,
+       item,
+       item.xPosition,
+       yPos,
+     );
++  }
+ 
+-    item.drawTick = tick;
++  @override
++  bool shouldRepaint(covariant ScrollDanmakuPainter oldDelegate) {
++    return super.shouldRepaint(oldDelegate) ||
++        oldDelegate.trackHeight != trackHeight ||
++        oldDelegate.durationInMicroseconds != durationInMicroseconds;
+   }
+ }
+diff --git a/lib/special_danmaku_painter.dart b/lib/special_danmaku_painter.dart
+index b5e5443..54b0f3c 100644
+--- a/lib/special_danmaku_painter.dart
++++ b/lib/special_danmaku_painter.dart
+@@ -4,29 +4,28 @@ import 'dart:ui' as ui;
+ import 'package:canvas_danmaku/base_danmaku_painter.dart';
+ import 'package:canvas_danmaku/models/danmaku_content_item.dart';
+ import 'package:canvas_danmaku/models/danmaku_item.dart';
+-import 'package:canvas_danmaku/utils/utils.dart';
+ import 'package:material_ui/material_ui.dart';
+ 
+ final class SpecialDanmakuPainter extends BaseDanmakuPainter {
+-  List<DanmakuItem> danmakuItems;
++  final List<DanmakuItem> danmakuItems;
+ 
+-  SpecialDanmakuPainter({
+-    required super.length,
++  const SpecialDanmakuPainter({
+     required this.danmakuItems,
+     required super.fontSize,
+     required super.fontWeight,
+     required super.strokeWidth,
+     required super.running,
+-    required super.tick,
+-    super.batchThreshold,
++    required super.frameTime,
+   });
+ 
+-  static final _paint = Paint();
++  static final _paint = Paint()..filterQuality = FilterQuality.low;
+ 
+-  void paintDanmaku(ui.Canvas canvas, ui.Size size, DanmakuItem item) {
+-    final elapsed = tick - (item.drawTick ??= tick);
++  void paintDanmaku(ui.Canvas canvas, ui.Size size, DanmakuItem item, int time) {
++    if (item.image == null) return;
++
++    final elapsed = time - (item.drawTick ??= time);
+     final content = item.content as SpecialDanmakuContentItem;
+-    if (0 <= elapsed && elapsed < content.duration) {
++    if (0 <= elapsed && elapsed < content.durationInMicroseconds) {
+       _paintSpecialDanmaku(canvas, item, content, size, elapsed);
+     } else {
+       item.expired = true;
+@@ -41,14 +40,17 @@ final class SpecialDanmakuPainter extends BaseDanmakuPainter {
+         ? item.color
+         : item.color.withValues(
+             alpha: item.alphaTween!.transform(
+-            elapsed / item.duration,
++            elapsed / item.durationInMicroseconds,
+           ));
+ 
+     // 位移动画
+     double dx, dy;
+-    if (elapsed > item.translationStartDelay) {
+-      late final translateProgress = item.easingType.transform(min(1.0,
+-          (elapsed - item.translationStartDelay) / item.translationDuration));
++    final translationStartDelay = item.translationStartDelayInMicroseconds;
++    if (elapsed > translationStartDelay) {
++      late final translateProgress = item.easingType.transform(min(
++          1.0,
++          (elapsed - translationStartDelay) /
++              item.translationDurationInMicroseconds));
+ 
+       double getOffset(Tween<double> tween) => tween is ConstantTween
+           ? tween.begin!
+@@ -63,13 +65,9 @@ final class SpecialDanmakuPainter extends BaseDanmakuPainter {
+     dx += item.rect.left;
+     dy += item.rect.top;
+ 
+-    paintImg(
++    BaseDanmakuPainter.paintImage(
+       canvas,
+-      dm.image ??= DmUtils.recordSpecialDanmakuImg(
+-        content: item,
+-        fontWeight: fontWeight,
+-        strokeWidth: strokeWidth,
+-      ),
++      dm.image!,
+       dx,
+       dy,
+       item.rect.width,
+@@ -78,48 +76,15 @@ final class SpecialDanmakuPainter extends BaseDanmakuPainter {
+     );
+   }
+ 
+-  void paintImg(
+-    ui.Canvas canvas,
+-    ui.Image image,
+-    double dx,
+-    double dy,
+-    double imgW,
+-    double imgH,
+-    Paint paint,
+-  ) {
+-    if (image.width == imgW.ceil()) {
+-      canvas.drawImage(image, Offset(dx, dy), paint);
+-    } else {
+-      final src =
+-          Rect.fromLTWH(0, 0, image.width.toDouble(), image.height.toDouble());
+-      final dst = Rect.fromLTWH(dx, dy, imgW, imgH);
+-      canvas.drawImageRect(image, src, dst, paint);
+-    }
+-  }
+-
+   @override
+   void paint(Canvas canvas, Size size) {
+-    final ui.PictureRecorder? pictureRecorder;
+-    final Canvas pictureCanvas;
+-    final length = danmakuItems.length;
++    if (danmakuItems.isEmpty) return;
+ 
+-    if (length > batchThreshold) {
+-      pictureRecorder = ui.PictureRecorder();
+-      pictureCanvas = Canvas(pictureRecorder);
+-    } else {
+-      pictureRecorder = null;
+-      pictureCanvas = canvas;
+-    }
++    final time = frameTime.value;
+     for (var i in danmakuItems) {
+       if (i.expired) continue;
+ 
+-      paintDanmaku(pictureCanvas, size, i);
+-    }
+-
+-    if (pictureRecorder != null) {
+-      final ui.Picture picture = pictureRecorder.endRecording();
+-      canvas.drawPicture(picture);
+-      picture.dispose();
++      paintDanmaku(canvas, size, i, time);
+     }
+   }
+ }
+diff --git a/lib/static_danmaku_painter.dart b/lib/static_danmaku_painter.dart
+index 8520b24..55a9acb 100644
+--- a/lib/static_danmaku_painter.dart
++++ b/lib/static_danmaku_painter.dart
+@@ -6,20 +6,20 @@ final class StaticDanmakuPainter extends CustomPainter {
+   final int count;
+   final double trackHeight;
+   final List<DanmakuItem?> danmakuItems;
+-  final double staticDurationInMilliseconds;
+   final double fontSize;
+   final int fontWeight;
+   final double strokeWidth;
++  final int paintRevision;
+   final int tick;
+ 
+   StaticDanmakuPainter({
+     required this.count,
+     required this.trackHeight,
+     required this.danmakuItems,
+-    required this.staticDurationInMilliseconds,
+     required this.fontSize,
+     required this.fontWeight,
+     required this.strokeWidth,
++    required this.paintRevision,
+     required this.tick,
+   });
+ 
+@@ -27,30 +27,27 @@ final class StaticDanmakuPainter extends CustomPainter {
+   void paint(Canvas canvas, Size size) {
+     for (int i = 0; i < danmakuItems.length; i++) {
+       final item = danmakuItems[i];
+-      if (item != null) {
+-        item
+-          ..drawTick ??= tick
+-          ..drawParagraphIfNeeded(
+-            fontSize,
+-            fontWeight,
+-            strokeWidth,
+-          )
+-          ..xPosition = (size.width - item.width) / 2;
++      if (item == null || item.image == null) continue;
+ 
+-        BaseDanmakuPainter.paintImg(
+-          canvas,
+-          item,
+-          item.xPosition,
+-          trackHeight * i,
+-        );
+-      }
++      item
++        ..drawTick ??= tick
++        ..xPosition = (size.width - item.width) / 2;
++
++      BaseDanmakuPainter.paintImg(
++        canvas,
++        item,
++        item.xPosition,
++        trackHeight * i,
++      );
+     }
+   }
+ 
+   @override
+   bool shouldRepaint(covariant StaticDanmakuPainter oldDelegate) =>
+       oldDelegate.count != count ||
++      oldDelegate.trackHeight != trackHeight ||
+       oldDelegate.fontSize != fontSize ||
+       oldDelegate.fontWeight != fontWeight ||
+-      oldDelegate.strokeWidth != strokeWidth;
++      oldDelegate.strokeWidth != strokeWidth ||
++      oldDelegate.paintRevision != paintRevision;
+ }
+diff --git a/lib/utils/utils.dart b/lib/utils/utils.dart
+index aa0f4f6..cd16b42 100644
+--- a/lib/utils/utils.dart
++++ b/lib/utils/utils.dart
+@@ -121,8 +121,8 @@ abstract final class DmUtils {
+ 
+     final pic = rec.endRecording();
+     final img = pic.toImageSync(
+-      (w * devicePixelRatio).ceil(),
+-      (h * devicePixelRatio).ceil(),
++      max(1, (w * devicePixelRatio).ceil()),
++      max(1, (h * devicePixelRatio).ceil()),
+     );
+     pic.dispose();
+     return img;
+@@ -215,7 +215,10 @@ abstract final class DmUtils {
+     content.rect = rect;
+ 
+     final pic = rec.endRecording();
+-    final img = pic.toImageSync(width.ceil(), height.ceil());
++    final img = pic.toImageSync(
++      max(1, width.ceil()),
++      max(1, height.ceil()),
++    );
+     pic.dispose();
+ 
+     return img;

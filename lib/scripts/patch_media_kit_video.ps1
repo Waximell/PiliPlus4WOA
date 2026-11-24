@@ -1,4 +1,4 @@
-# PiliPlus4WOA: patch media_kit_video's Windows native renderer.
+﻿# PiliPlus4WOA: patch media_kit_video's Windows native renderer.
 #
 # Why this file exists (instead of a .patch applied with `git apply`):
 # the code we need to touch lives in a *git* dependency in the pub cache, whose
@@ -873,17 +873,6 @@ void VideoOutput::SetSize(std::optional<int64_t> width,
     if (width.has_value()) {
 '@
 
-$OldDxgiTimingOffset = @'
-    mpv_set_option_string(handle_, "video-sync", "audio");
-    mpv_set_option_string(handle_, "video-timing-offset", "0");
-'@
-$NewDxgiTimingOffset = @'
-    mpv_set_option_string(handle_, "video-sync", "audio");
-    // PiliPlus4WOA: use mpv's default 50ms (0.05) presentation lookahead
-    // headroom instead of 0 to avoid micro-stutters right on the VSync deadline.
-    mpv_set_option_string(handle_, "video-timing-offset", "0.05");
-'@
-
 $OldDxgiProducerSignal = @'
 void MailboxSwapChain::ProducerCommit() {
   auto& ws = slots_[write_slot_];
@@ -910,17 +899,20 @@ HANDLE MailboxSwapChain::ConsumerAcquire() {
 '@
 $NewDxgiConsumerAcquire = @'
 HANDLE MailboxSwapChain::ConsumerAcquire() {
-  // PiliPlus4WOA: non-blockingly check if the pending frame has already completed.
-  // When mpv signals a frame and calls MarkTextureFrameAvailable, Flutter's
-  // raster callback arrives several milliseconds later -- by which time the GPU
-  // has almost always finished rendering. Promoting here eliminates 1-2 frames
-  // of presentation latency and avoids dropping frames if ProducerCommit runs late.
+  // PiliPlus4WOA: non-blockingly promote a fence-completed pending slot while
+  // keeping the 4-slot rotating DXGI shared handles lock-free (no CopyResource,
+  // no ID3D11Multithread contention with d3d11va, and fresh handle re-binding
+  // in Flutter ExternalTextureD3d when resuming from background playback).
+  // Read the completed slot directly from mailbox_state_ to avoid any stale
+  // overwrite race on latest_completed_slot_.
   uint32_t snap = mailbox_state_.load(std::memory_order_acquire);
   if (snap & (1u << 6)) {  // has_pending
     const int pend = static_cast<int>((snap >> 4) & 0x3u);
     const int comp = static_cast<int>((snap >> 2) & 0x3u);
     const int fr   = static_cast<int>(snap & 0x3u);
-    if (slots_[pend].fence->GetCompletedValue() >= slots_[pend].fence_value) {
+    auto* fence = slots_[pend].fence.Get();
+    if (fence != nullptr &&
+        fence->GetCompletedValue() >= slots_[pend].fence_value) {
       const uint32_t snap_desired =
           (static_cast<uint32_t>(comp) << 4) |
           (static_cast<uint32_t>(pend) << 2) |
@@ -928,14 +920,112 @@ HANDLE MailboxSwapChain::ConsumerAcquire() {
       if (mailbox_state_.compare_exchange_strong(
               snap, snap_desired,
               std::memory_order_acq_rel,
-              std::memory_order_relaxed)) {
-        latest_completed_slot_.store(pend, std::memory_order_release);
+              std::memory_order_acquire)) {
+        return slots_[pend].shared_handle;
       }
     }
   }
-  return slots_[latest_completed_slot_.load(std::memory_order_acquire)]
-      .shared_handle;
+  const int completed = static_cast<int>((snap >> 2) & 0x3u);
+  return slots_[completed].shared_handle;
 }
+'@
+
+$OldDxgiVideoHeaderIncludes = @'
+#include <future>
+#include <memory>
+'@
+$NewDxgiVideoHeaderIncludes = @'
+#include <atomic>
+#include <future>
+#include <memory>
+'@
+
+$OldDxgiVideoHeaderPending = @'
+  bool destroyed_ = false;
+
+  std::mutex textures_mutex_ = std::mutex();
+'@
+$NewDxgiVideoHeaderPending = @'
+  bool destroyed_ = false;
+  std::atomic<bool> render_pending_{false};
+
+  std::mutex textures_mutex_ = std::mutex();
+'@
+
+$OldDxgiNotifyRender = @'
+void VideoOutput::NotifyRender() {
+  if (destroyed_) {
+    return;
+  }
+  thread_pool_ref_->Post(std::bind(&VideoOutput::CheckAndResize, this));
+  thread_pool_ref_->Post(std::bind(&VideoOutput::Render, this));
+}
+'@
+$NewDxgiNotifyRender = @'
+void VideoOutput::NotifyRender() {
+  if (destroyed_) {
+    return;
+  }
+  // PiliPlus4WOA: coalesce duplicate wakeup callbacks (upstream media-kit
+  // PR #1474) and run CheckAndResize + Render in one queued task so
+  // ThreadPool(1) never builds up a multi-task backlog.
+  if (render_pending_.exchange(true, std::memory_order_acq_rel)) {
+    return;
+  }
+  thread_pool_ref_->Post([this]() {
+    render_pending_.store(false, std::memory_order_release);
+    if (destroyed_) {
+      return;
+    }
+    CheckAndResize();
+    Render();
+  });
+}
+'@
+
+$OldDxgiRenderResult = @'
+        mpv_render_context_render(render_context_, params);
+        target->Release();
+      } else {
+        std::cout << "media_kit: VideoOutput: could not obtain a D3D11 render "
+                     "target (hr=0x"
+                  << std::hex << hr << std::dec << ")" << std::endl;
+      }
+      mpv_render_context_report_swap(render_context_);
+      g_piliTrace.swap++;
+      d3d11_renderer_->ProducerCommit();
+      g_piliTrace.commit++;
+'@
+$NewDxgiRenderResult = @'
+        const int render_res = mpv_render_context_render(render_context_, params);
+        target->Release();
+        mpv_render_context_report_swap(render_context_);
+        g_piliTrace.swap++;
+        if (render_res >= 0) {
+          d3d11_renderer_->ProducerCommit();
+          g_piliTrace.commit++;
+        }
+      } else {
+        std::cout << "media_kit: VideoOutput: could not obtain a D3D11 render "
+                     "target (hr=0x"
+                  << std::hex << hr << std::dec << ")" << std::endl;
+        // Always report_swap after MPV_RENDER_UPDATE_FRAME under
+        // ADVANCED_CONTROL so vo_libmpv does not stall waiting for flip_count.
+        mpv_render_context_report_swap(render_context_);
+        g_piliTrace.swap++;
+      }
+'@
+
+$OldDxgiGpuAcquireNullGuard = @'
+                desc->handle = d3d11_renderer_->ConsumerAcquire();
+                return desc;
+'@
+$NewDxgiGpuAcquireNullGuard = @'
+                desc->handle = d3d11_renderer_->ConsumerAcquire();
+                if (!desc->handle) {
+                  return (FlutterDesktopGpuSurfaceDescriptor*)nullptr;
+                }
+                return desc;
 '@
 
 $edits = @(
@@ -971,10 +1061,14 @@ if ($useAngle) {
     )
 } else {
     $edits += @(
-        @{ file = $videoPath; old = $OldDxgiSetSize; new = $NewDxgiSetSize; label = "video_output.cc: proportional software dimensions on explicit resize" },
-        @{ file = $videoPath; old = $OldDxgiTimingOffset; new = $NewDxgiTimingOffset; label = "video_output.cc: video-timing-offset 0.05" },
         @{ file = $mailboxPath; old = $OldDxgiProducerSignal; new = $NewDxgiProducerSignal; label = "mailbox_swap_chain.cc: ProducerCommit flush" },
-        @{ file = $mailboxPath; old = $OldDxgiConsumerAcquire; new = $NewDxgiConsumerAcquire; label = "mailbox_swap_chain.cc: ConsumerAcquire promote pending if completed" }
+        @{ file = $mailboxPath; old = $OldDxgiConsumerAcquire; new = $NewDxgiConsumerAcquire; label = "mailbox_swap_chain.cc: ConsumerAcquire lock-free pending promotion" },
+        @{ file = $videoHeaderPath; old = $OldDxgiVideoHeaderIncludes; new = $NewDxgiVideoHeaderIncludes; label = "video_output.h: include atomic" },
+        @{ file = $videoHeaderPath; old = $OldDxgiVideoHeaderPending; new = $NewDxgiVideoHeaderPending; label = "video_output.h: render_pending_ coalescing flag" },
+        @{ file = $videoPath; old = $OldDxgiSetSize; new = $NewDxgiSetSize; label = "video_output.cc: proportional software dimensions on explicit resize" },
+        @{ file = $videoPath; old = $OldDxgiNotifyRender; new = $NewDxgiNotifyRender; label = "video_output.cc: coalesce NotifyRender (media-kit PR #1474)" },
+        @{ file = $videoPath; old = $OldDxgiRenderResult; new = $NewDxgiRenderResult; label = "video_output.cc: always report_swap and commit only on render success" },
+        @{ file = $videoPath; old = $OldDxgiGpuAcquireNullGuard; new = $NewDxgiGpuAcquireNullGuard; label = "video_output.cc: guard null ConsumerAcquire handle" }
     )
 }
 

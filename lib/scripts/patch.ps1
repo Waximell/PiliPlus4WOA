@@ -1,4 +1,4 @@
-param(
+﻿param(
     # WOA 修改版：本 fork 只有 Windows 一个平台，所有分支已收敛为 Windows 行为，
     # 因此该参数不再参与任何判断；保留它是为了不改动调用方
     # （.github/workflows/win_arm64.yml 仍以 `patch.ps1 windows` 调用）。
@@ -219,6 +219,37 @@ foreach ($patch in $patches_material) {
     if ($LASTEXITCODE -ne 0) { throw "$LASTEXITCODE" }
 }
 
+# WOA 修改版：对齐上游 Predidit/canvas_danmaku (#19 pipeline / #25 microsecond repaint)
+# 与 bggRGjQaUbCoE/canvas_danmaku (#19 FilterQuality.low) 的弹幕渲染管线补丁。
+$CanvasDanmakuDir = Get-PackageDirectory "canvas_danmaku"
+if (-not (Test-Path -LiteralPath $CanvasDanmakuDir)) {
+    throw "canvas_danmaku package directory not found: $CanvasDanmakuDir"
+}
+Write-Host "canvas_danmaku dir: $CanvasDanmakuDir"
+$CanvasDanmakuPatch = Join-Path $env:GITHUB_WORKSPACE "lib/scripts/canvas_danmaku.patch"
+(Get-Content -LiteralPath $CanvasDanmakuPatch -Raw) -replace "`r`n", "`n" |
+    Set-Content -LiteralPath $CanvasDanmakuPatch -NoNewline
+
+Push-Location $CanvasDanmakuDir
+try {
+    git apply --reverse --check $CanvasDanmakuPatch 2>$null
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host "lib/scripts/canvas_danmaku.patch already applied"
+    } else {
+        git apply --check $CanvasDanmakuPatch
+        if ($LASTEXITCODE -ne 0) {
+            throw "canvas_danmaku.patch check failed with exit code $LASTEXITCODE"
+        }
+        git apply $CanvasDanmakuPatch
+        if ($LASTEXITCODE -ne 0) {
+            throw "canvas_danmaku.patch apply failed with exit code $LASTEXITCODE"
+        }
+        Write-Host "lib/scripts/canvas_danmaku.patch applied OK"
+    }
+} finally {
+    Pop-Location
+}
+
 # WOA 修改版：给 media_kit_video 的 Windows 原生渲染路径打补丁
 # （画面冻结的取证计数器 + SetSize 的锁修复）。
 # 必须在 flutter pub get 之后 —— 那时 pub cache 里才有 media-kit 的 git 检出。
@@ -232,4 +263,16 @@ try {
     }
 } catch {
     throw "patch_media_kit_video.ps1 failed: $_"
+}
+
+# WOA 修改版：回溯合入 nativeapi-core 上游针对 Windows 的两项修复
+# （#97 移除全局 EVENT_OBJECT_LOCATIONCHANGE 鼠标/窗口移动洪泛 hook 并延迟安装遮挡监听；
+#   #95 加固 WindowManager::GetCurrent / GetAll 跨线程与隐藏窗口查找）。
+try {
+    & "$env:GITHUB_WORKSPACE/lib/scripts/patch_cnativeapi.ps1"
+    if ($LASTEXITCODE -ne 0) {
+        throw "exit code $LASTEXITCODE"
+    }
+} catch {
+    throw "patch_cnativeapi.ps1 failed: $_"
 }
