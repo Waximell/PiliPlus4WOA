@@ -48,6 +48,18 @@ class WindowController {
   static const _syncChannel = MethodChannel('piliplus/window_sync');
   bool _isTransitioning = false;
   bool get isTransitioning => _isTransitioning;
+  bool _playbackKeepAlive = false;
+
+  Future<void> setPlaybackKeepAlive(bool playing) async {
+    if (!Platform.isWindows) return;
+    // Win32 owns visibility. ShowWindowAsync can still report the old state
+    // here when a tray restore races a continuing background playback.
+    if (_playbackKeepAlive == playing) return;
+    _playbackKeepAlive = playing;
+    try {
+      await _syncChannel.invokeMethod('setPlaybackKeepAlive', playing);
+    } catch (_) {}
+  }
 
   Future<void> beginTransition() async {
     _isTransitioning = true;
@@ -234,6 +246,7 @@ class WindowController {
 
   Future<void> onClose() async {
     _bgTrimTimer?.cancel();
+    setPlaybackKeepAlive(false);
     MemoryPressureMonitor.instance.dispose();
     await GStorage.compact();
     await GStorage.close();
@@ -288,6 +301,7 @@ class WindowController {
   }
 
   void dispose() {
+    setPlaybackKeepAlive(false);
     _moveTimer?.cancel();
     _resizeTimer?.cancel();
     _bgTrimTimer?.cancel();
