@@ -1,6 +1,7 @@
 #include "flutter_window.h"
 
 #include <optional>
+#include <mmsystem.h>
 #include "touch_input_guard.h"
 
 #include "flutter/generated_plugin_registrant.h"
@@ -47,6 +48,18 @@ bool FlutterWindow::OnCreate() {
           result->Success();
         } else if (call.method_name() == "endResizeBatch") {
           SetDeferChildResize(false);
+          UpdatePlaybackKeepAliveTimer();
+          if (flutter_controller_) {
+            flutter_controller_->ForceRedraw();
+          }
+          result->Success();
+        } else if (call.method_name() == "nudgeCompositor") {
+          SetDeferChildResize(false);
+          SyncChildContentSize();
+          UpdatePlaybackKeepAliveTimer();
+          if (flutter_controller_) {
+            flutter_controller_->ForceRedraw();
+          }
           result->Success();
         } else if (call.method_name() == "setPlaybackKeepAlive") {
           bool enabled = false;
@@ -62,10 +75,6 @@ bool FlutterWindow::OnCreate() {
         }
       });
 
-  // Initialize SMTC controller
-  smtc_controller_.Initialize(GetHandle(),
-                              flutter_controller_->engine()->messenger());
-
   // flutter_controller_->engine()->SetNextFrameCallback([&]() {
   //   this->Show();
   // });
@@ -80,10 +89,18 @@ bool FlutterWindow::OnCreate() {
 
 void FlutterWindow::UpdatePlaybackKeepAliveTimer() {
   const HWND hwnd = GetHandle();
+  // Keep media timers accurate even when minimized, independently of redraws.
+  if (playback_keepalive_ && !playback_timer_resolution_) {
+    playback_timer_resolution_ = ::timeBeginPeriod(1) == TIMERR_NOERROR;
+  } else if (!playback_keepalive_ && playback_timer_resolution_) {
+    ::timeEndPeriod(1);
+    playback_timer_resolution_ = false;
+  }
   const bool should_run = playback_keepalive_ && flutter_controller_ &&
                           hwnd && ::IsWindowVisible(hwnd) &&
                           !::IsIconic(hwnd);
   if (should_run && !keepalive_timer_active_) {
+    if (!IsDeferringChildResize()) flutter_controller_->ForceRedraw();
     if (::SetTimer(hwnd, kPlaybackKeepAliveTimerId,
                    kPlaybackKeepAliveIntervalMs, nullptr) != 0) {
       keepalive_timer_active_ = true;
@@ -103,7 +120,6 @@ void FlutterWindow::OnDestroy() {
     window_sync_channel_->SetMethodCallHandler(nullptr);
     window_sync_channel_ = nullptr;
   }
-  smtc_controller_.Dispose();
 
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
@@ -116,21 +132,37 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  const bool affects_visibility =
+      message == WM_SIZE || message == WM_SHOWWINDOW ||
+      message == WM_WINDOWPOSCHANGED || message == WM_DISPLAYCHANGE ||
+      message == WM_POWERBROADCAST;
+  const bool display_or_power_resume =
+      message == WM_DISPLAYCHANGE ||
+      (message == WM_POWERBROADCAST &&
+       (wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND));
+
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =
         flutter_controller_->HandleTopLevelWindowProc(hwnd, message, wparam,
                                                       lparam);
     if (result) {
+      if (affects_visibility) {
+        if (display_or_power_resume) {
+          SyncChildContentSize();
+        }
+        UpdatePlaybackKeepAliveTimer();
+        if (display_or_power_resume && flutter_controller_ &&
+            ::IsWindowVisible(hwnd) && !::IsIconic(hwnd) &&
+            !IsDeferringChildResize()) {
+          flutter_controller_->ForceRedraw();
+        }
+      }
       return *result;
     }
   }
 
   switch (message) {
-    case piliplus::WM_APP_SMTC_EVENT:
-      smtc_controller_.ProcessQueuedEvents();
-      return 0;
-
     case WM_TIMER:
       if (wparam == kPlaybackKeepAliveTimerId) {
         if (!playback_keepalive_ || !flutter_controller_ ||
@@ -154,9 +186,16 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
 
   const LRESULT result =
       Win32Window::MessageHandler(hwnd, message, wparam, lparam);
-  if (message == WM_SIZE || message == WM_SHOWWINDOW ||
-      message == WM_WINDOWPOSCHANGED) {
+  if (affects_visibility) {
+    if (display_or_power_resume) {
+      SyncChildContentSize();
+    }
     UpdatePlaybackKeepAliveTimer();
+    if (display_or_power_resume && flutter_controller_ &&
+        ::IsWindowVisible(hwnd) && !::IsIconic(hwnd) &&
+        !IsDeferringChildResize()) {
+      flutter_controller_->ForceRedraw();
+    }
   }
   return result;
 }

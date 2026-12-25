@@ -1,4 +1,4 @@
-import 'dart:async' show StreamSubscription, Timer, unawaited;
+import 'dart:async' show Completer, StreamSubscription, Timer, unawaited;
 import 'dart:convert' show ascii, utf8;
 import 'dart:io' show Platform;
 import 'dart:math' show max, min;
@@ -38,14 +38,15 @@ import 'package:PiliPlus/utils/android/bindings.g.dart';
 import 'package:PiliPlus/utils/asset_utils.dart';
 import 'package:PiliPlus/utils/desktop/calc_window_position.dart'
     show calcWindowBounds, currentWorkArea;
-import 'package:PiliPlus/utils/desktop/window_bounds.dart' show calcPipBounds;
+import 'package:PiliPlus/utils/desktop/window_bounds.dart' show calcPipBounds, windowsPipSizes;
 import 'package:PiliPlus/utils/desktop/memory_pressure_monitor.dart';
+import 'package:PiliPlus/utils/desktop/playback_health.dart';
+import 'package:PiliPlus/utils/desktop/windows_playback_probe.dart';
 import 'package:PiliPlus/utils/desktop/window_controller.dart';
 import 'package:PiliPlus/utils/device_utils.dart';
 import 'package:PiliPlus/utils/duration_utils.dart';
 import 'package:PiliPlus/utils/extension/box_ext.dart';
 import 'package:PiliPlus/utils/extension/num_ext.dart';
-import 'package:PiliPlus/utils/extension/native_geometry_ext.dart';
 import 'package:PiliPlus/utils/feed_back.dart';
 import 'package:PiliPlus/utils/image_utils.dart';
 import 'package:PiliPlus/utils/page_utils.dart';
@@ -57,8 +58,8 @@ import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:PiliPlus/utils/utils.dart';
 import 'package:archive/archive.dart' show getCrc32;
 import 'package:canvas_danmaku/canvas_danmaku.dart';
-import 'package:easy_debounce/easy_throttle.dart';
 import 'package:flutter/foundation.dart' show kDebugMode;
+import 'package:flutter/scheduler.dart' show SchedulerBinding;
 import 'package:flutter/services.dart' show HapticFeedback, DeviceOrientation;
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:flutter_volume_controller/flutter_volume_controller.dart';
@@ -239,53 +240,6 @@ class PlPlayerController with BlockConfigMixin, PlayerVolumeMixin {
   // 让竖屏视频退出、再进横屏视频时，PiP 窗口按新比例就地调整而不是弹回默认尺寸。
   static nativeapi.Rectangle? _lastPipBounds;
 
-  nativeapi.Rectangle _adjustPipBounds(
-    nativeapi.Rectangle lastRect,
-    nativeapi.Size size,
-    double aspectRatio,
-  ) {
-    final lastSize = lastRect.size;
-    final lastOrientation = lastSize.orientation;
-    final orientation = size.orientation;
-
-    if (lastOrientation != orientation) {
-      final double width, height;
-      switch (orientation) {
-        case .portrait:
-          if (lastSize.width > size.height) {
-            height = min(
-              lastSize.width,
-              _lastWindowBounds?.size.height ?? size.height,
-            );
-            width = height * aspectRatio;
-          } else {
-            height = size.height;
-            width = size.width;
-          }
-        case .landscape:
-          if (lastSize.height > size.width) {
-            width = lastSize.height;
-            height = width / aspectRatio;
-          } else {
-            height = size.height;
-            width = size.width;
-          }
-      }
-      return _lastPipBounds = nativeapi.Rectangle(
-        x: lastRect.x,
-        y: lastRect.y,
-        width: width,
-        height: height,
-      );
-    }
-    return _lastPipBounds = nativeapi.Rectangle(
-      x: lastRect.x,
-      y: lastRect.y,
-      width: lastSize.width,
-      height: lastSize.width / aspectRatio,
-    );
-  }
-
   bool updatePipBounds(nativeapi.Window window) {
     if (isDesktopPip && !_pipTransitioning) {
       _lastPipBounds = window.bounds;
@@ -358,48 +312,27 @@ class PlPlayerController with BlockConfigMixin, PlayerVolumeMixin {
       }
       _lastWindowBounds = window.bounds;
 
-      const shortSide = 280.0;
-      const minShortSide = 160.0;
-      final nativeapi.Size size;
-      final nativeapi.Size minimumSize;
       final state = videoPlayerController!.state;
-      int width = state.width;
-      int height = state.height;
-      if (width == 0) {
-        width = this.width ?? 16;
-      }
-      if (height == 0) {
-        height = this.height ?? 9;
-      }
-      final aspectRatio = width / height;
-      if (height > width) {
-        size = nativeapi.Size(
-          width: shortSide,
-          height: shortSide / aspectRatio,
-        );
-        minimumSize = nativeapi.Size(
-          width: minShortSide,
-          height: minShortSide / aspectRatio,
-        );
-      } else {
-        size = nativeapi.Size(
-          width: shortSide * aspectRatio,
-          height: shortSide,
-        );
-        minimumSize = nativeapi.Size(
-          width: minShortSide * aspectRatio,
-          height: minShortSide,
-        );
-      }
-
-      window.minimumSize = minimumSize;
+      final width = state.width > 0 ? state.width : this.width ?? 0;
+      final height = state.height > 0 ? state.height : this.height ?? 0;
+      final aspectRatio = width > 0 && height > 0 ? width / height : 16 / 9;
+      final workArea = currentWorkArea ?? const Rect.fromLTWH(0, 0, 1920, 1080);
+      final unit = aspectRatio >= 1
+          ? Size(aspectRatio, 1)
+          : Size(1, 1 / aspectRatio);
+      final sizes = Platform.isWindows
+          ? windowsPipSizes(workArea, aspectRatio)
+          : (target: unit * 280, minimum: unit * 160);
+      window.minimumSize = nativeapi.Size(
+        width: sizes.minimum.width,
+        height: sizes.minimum.height,
+      );
       setAlwaysOnTop(true, window: window);
 
-      final workArea = currentWorkArea ?? const Rect.fromLTWH(0, 0, 1920, 1080);
       final lastPip = _lastPipBounds;
       final pipRect = calcPipBounds(
-        targetSize: Size(size.width, size.height),
-        minSize: Size(minimumSize.width, minimumSize.height),
+        targetSize: sizes.target,
+        minSize: sizes.minimum,
         aspectRatio: aspectRatio,
         workArea: workArea,
         savedPipBounds: lastPip != null
@@ -474,6 +407,8 @@ class PlPlayerController with BlockConfigMixin, PlayerVolumeMixin {
 
   // 弹幕相关配置
   late final enableTapDm = PlatformUtils.isMobile && Pref.enableTapDm;
+  late final enableTwoFingerDoubleTapDm =
+      Pref.enableTwoFingerDoubleTapDm;
   late RuleFilter filters = Pref.danmakuFilterRule;
   // 关联弹幕控制器
   DanmakuController<DanmakuExtra>? danmakuController;
@@ -808,6 +743,26 @@ class PlPlayerController with BlockConfigMixin, PlayerVolumeMixin {
   }) async {
     try {
       _processing = true;
+      _sourceEpoch++;
+      _bufferingWatchdog.reset();
+      // A reload changes the epoch before the previous reconnect's finally.
+      // Release its lock here, while retaining the budget for the same item.
+      if (!_reconnecting || this.cid != cid || _bvid != bvid) {
+        _reconnectAttempts = 0;
+        _lastReconnectAt = DateTime.fromMillisecondsSinceEpoch(0);
+      }
+      _reconnecting = false;
+      _repairing = false;
+      _lastAudioRepair = _lastVideoRepair = _lastPresentationRepair = null;
+      _videoRepairStreak = 0;
+      _presentationRepairStreak = 0;
+      _unsampledTicks = 0;
+      _lastHealthySubmitted = null;
+      _lastHealthyPresented = null;
+      _sawHttpExpiredError = false;
+      _forceRefreshUrl = false;
+      _userPaused = !autoplay;
+      _resetHealth();
       this.isLive = isLive;
       _videoType = videoType ?? VideoType.ugc;
       this.width = width;
@@ -870,6 +825,9 @@ class PlPlayerController with BlockConfigMixin, PlayerVolumeMixin {
       }
     } finally {
       _processing = false;
+      if (_forceRefreshUrl && !_userPaused) {
+        _scheduleReconnect(forceRefreshUrl: true);
+      }
     }
   }
 
@@ -951,6 +909,7 @@ class PlPlayerController with BlockConfigMixin, PlayerVolumeMixin {
       opt['keep-open'] = 'yes';
       opt['force-window'] = 'no';
       opt['ao'] = 'wasapi';
+      opt['audio-buffer'] = '0.35';
       opt['audio-stream-silence'] = 'yes';
       opt['audio-exclusive'] = 'no';
       opt['audio-client-name'] = 'PiliPlus';
@@ -1208,44 +1167,239 @@ class PlPlayerController with BlockConfigMixin, PlayerVolumeMixin {
         message.contains('missing picture in access unit');
   }
 
+  static bool _isStreamOpenError(String message) {
+    return message.contains('SSL connect error') ||
+        message.contains('EDL: Could not open source file') ||
+        message.contains('Failed to open https://') ||
+        message.contains('Can not open external file https://');
+  }
+
+  static bool _isHttpExpiredError(String message) {
+    return message.contains('HTTP error 403') ||
+        message.contains('403 Forbidden') ||
+        message.contains('HTTP error 410') ||
+        message.contains('410 Gone');
+  }
+
   static bool _isAudioError(String message) {
     return message.contains('AUDCLNT_E_') ||
         message.contains('Error initializing device') ||
         message.contains('Could not open/initialize audio device') ||
         message.contains('Failed to initialize audio driver') ||
-        message.contains('Error decoding audio') ||
-        message.contains('decode_band_types: Input buffer exhausted');
+        message.contains('Received failure from audio thread');
   }
 
-  DateTime _lastAudioErrorRecoverAt = DateTime.fromMillisecondsSinceEpoch(0);
-  int _audioErrorRecoverCount = 0;
+  final _health = PlaybackHealth();
+  final _bufferingWatchdog = BufferingWatchdog();
+  final _healthClock = Stopwatch()..start();
+  WindowsPlaybackProbe? _probe;
+  Timer? _healthTimer;
+  Duration? _lastAudioRepair;
+  Duration? _lastVideoRepair;
+  Duration? _lastPresentationRepair;
+  int _videoRepairStreak = 0;
+  int _presentationRepairStreak = 0;
+  int _unsampledTicks = 0;
+  int? _lastHealthySubmitted;
+  int? _lastHealthyPresented;
+  int _lastDeviceLostCount = 0;
+  bool _sawHttpExpiredError = false;
+  bool _forceRefreshUrl = false;
+  bool _userPaused = false;
+  int _sourceEpoch = 0;
+  bool _repairing = false;
 
-  void _onAudioStreamError(String message) {
-    if (_playerCount == 0 || isRecovering.value || onlyPlayAudio.value) {
+  void _resetHealth() {
+    _unsampledTicks = 0;
+    _health.reset();
+  }
+
+  bool _hasVideoTrack(NativePlayer player) {
+    if (dataSource case FileSource(audioOnly: true)) return false;
+    return !onlyPlayAudio.value &&
+        (player.state.width > 0 ||
+            (player.state.videoParams.dw ?? 0) > 0 ||
+            (_appliedSurfaceWidth ?? 0) > 0 ||
+            (width ?? 0) > 0);
+  }
+
+  void _checkPlayback(NativePlayer player) {
+    if (_playerCount == 0 || !identical(player, _videoPlayerController) ||
+        player.state.completed || _userPaused || isSeeking.value || _processing ||
+        _pipTransitioning || _reconnecting || _repairing) {
+      _bufferingWatchdog.reset();
+      _resetHealth();
       return;
     }
-    final now = DateTime.now();
-    if (now.difference(_lastAudioErrorRecoverAt) < const Duration(seconds: 4)) {
+    if (isBuffering.value && !isLive && !isFileSource &&
+        dataStatus.value == DataStatus.loaded) {
+      if (_bufferingWatchdog.stalled(
+        _healthClock.elapsed,
+        player.state.position,
+        player.state.buffer,
+      )) {
+        _bufferingWatchdog.reset();
+        _scheduleReconnect(forceRefreshUrl: true);
+      }
+    } else {
+      _bufferingWatchdog.reset();
+    }
+    if (!player.state.playing || isBuffering.value) {
+      _resetHealth();
       return;
     }
-    if (now.difference(_lastAudioErrorRecoverAt) >
-        const Duration(seconds: 20)) {
-      _audioErrorRecoverCount = 0;
+    final probe = _probe;
+    if (probe == null) return;
+    final sample = probe.poll();
+    if (!sample.sampled) {
+      // Do not wipe accumulated stall streaks when mpv's core thread is busy.
+      _unsampledTicks++;
+      if (_unsampledTicks < 3) {
+        return;
+      }
+    } else {
+      _unsampledTicks = 0;
     }
-    _lastAudioErrorRecoverAt = now;
-    _audioErrorRecoverCount++;
-    Utils.reportError(
-      'audio error recovery #$_audioErrorRecoverCount: $message',
-      null,
+    final window = WindowController.instance.window;
+    final visible = _hasVideoTrack(player) &&
+        window != null &&
+        window.isVisible &&
+        !window.isMinimized;
+    // Background and audio-only playback may never submit a visible frame.
+    if (!visible && _reconnectAttempts > 0 &&
+        DateTime.now().difference(_lastReconnectAt) > const Duration(minutes: 1)) {
+      _reconnectAttempts = 0;
+    }
+    if (visible && !SchedulerBinding.instance.framesEnabled) {
+      // Heal WindowsLifecycleManager hidden/visible desync immediately.
+      unawaited(WindowController.instance.nudgeCompositor());
+    }
+    final frames = visible ? probe.frames() : null;
+    if (frames != null) {
+      if (_lastHealthySubmitted != null &&
+          frames.submitted > _lastHealthySubmitted!) {
+        _videoRepairStreak = 0;
+        if (!_reconnecting) {
+          _reconnectAttempts = 0;
+        }
+      }
+      _lastHealthySubmitted = frames.submitted;
+      if (_lastHealthyPresented != null &&
+          frames.presented > _lastHealthyPresented!) {
+        _presentationRepairStreak = 0;
+      }
+      _lastHealthyPresented = frames.presented;
+    }
+    final lostCount = visible ? (probe.deviceLost() ?? 0) : 0;
+    if (lostCount > _lastDeviceLostCount) {
+      _lastDeviceLostCount = lostCount;
+      unawaited(
+        _repairPlayback(
+          player,
+          PlaybackFault.video,
+          'd3d11-device-lost=$lostCount clock=$sample frames=$frames',
+          deviceLost: true,
+        ),
+      );
+      return;
+    }
+    final fault = _health.sample(
+      position: player.state.position,
+      audio: sample.sampled ? sample.pts : null,
+      frames: frames,
+      visible: visible,
     );
-    _reloadAudioOutput();
+    if (fault != null) {
+      unawaited(_repairPlayback(player, fault, 'clock=$sample frames=$frames'));
+    }
+  }
+
+  Future<void> _repairPlayback(
+    NativePlayer player,
+    PlaybackFault fault,
+    String reason, {
+    bool deviceLost = false,
+  }) async {
+    if (_playerCount == 0 || !identical(player, _videoPlayerController) ||
+        _repairing || _processing || isSeeking.value || _reconnecting ||
+        player.state.completed) {
+      return;
+    }
+    final now = _healthClock.elapsed;
+    switch (fault) {
+      case PlaybackFault.audio:
+        if (_lastAudioRepair != null &&
+            now - _lastAudioRepair! < const Duration(seconds: 8)) {
+          return;
+        }
+        _lastAudioRepair = now;
+      case PlaybackFault.presentation:
+        if (_lastPresentationRepair != null &&
+            now - _lastPresentationRepair! < const Duration(seconds: 3)) {
+          return;
+        }
+        _lastPresentationRepair = now;
+      case PlaybackFault.video:
+        if (!deviceLost &&
+            _lastVideoRepair != null &&
+            now - _lastVideoRepair! < const Duration(seconds: 10)) {
+          return;
+        }
+        _lastVideoRepair = now;
+    }
+    _repairing = true;
+    _resetHealth();
+    final epoch = _sourceEpoch;
+    try {
+      final streak = fault == PlaybackFault.presentation
+          ? ++_presentationRepairStreak
+          : (fault == PlaybackFault.video ? ++_videoRepairStreak : 1);
+      Utils.reportError(
+        'playback recovery: ${fault.name}#$streak pip=$isDesktopPip '
+        'pressure=${MemoryPressureMonitor.instance.level.name} $reason',
+        null,
+      );
+      if (fault == PlaybackFault.audio) {
+        // A corrupt AAC packet is not a lost endpoint. Never deselect aid:
+        // it can be a separate EDL stream or feed a lavfi normalization graph.
+        await player
+            .command(const ['ao-reload'])
+            .timeout(const Duration(seconds: 3));
+      } else if (fault == PlaybackFault.presentation) {
+        if (streak >= 2) {
+          // Stage 2: swap to a fresh MailboxSwapChain + Flutter external
+          // texture binding without interrupting audio or playback position.
+          await _rebindVideoSurface();
+        }
+        await WindowController.instance.nudgeCompositor();
+      } else if (isLive) {
+        await (refreshPlayUrl() ?? refreshPlayer());
+      } else if (!isFileSource &&
+          (_sawHttpExpiredError || streak >= 2 || deviceLost)) {
+        // Stage 2 / expired DASH URL: seeking inside a dead or 403 EDL video
+        // stream cannot recover while audio plays from buffer. Fetch fresh URLs.
+        _sawHttpExpiredError = false;
+        _forceRefreshUrl = false;
+        await (refreshPlayUrl() ?? refreshPlayer());
+      } else {
+        // Stage 1: re-prime the decoder without discarding the current URL or
+        // resuming a paused player. Use mpv's clock, not rounded UI progress.
+        await player.seek(player.state.position);
+      }
+    } catch (error) {
+      if (epoch == _sourceEpoch && _playerCount > 0) {
+        Utils.reportError('playback recovery failed: ${fault.name} $error', null);
+      }
+    } finally {
+      if (epoch == _sourceEpoch) _repairing = false;
+    }
   }
 
   // 是否已有一次自动重连在进行中（防止重连风暴/重复重连）
   bool _reconnecting = false;
+  bool get isReconnecting => _reconnecting;
   int _reconnectAttempts = 0;
-  // 重连冷却：上次发起重连的时间。若距上次不足冷却期则忽略本次错误，
-  // 避免 CDN 短时间反复断流时触发重连风暴（每次重连失败都会堆积泄漏）。
+  // 冷却期内合并开流失败事件，忽略重复的网络抖动。
   DateTime _lastReconnectAt = DateTime.fromMillisecondsSinceEpoch(0);
   static const Duration _reconnectCooldown = Duration(seconds: 10);
   // 用户是否主动暂停过。play() 清、pause() 置。
@@ -1347,9 +1501,7 @@ class PlPlayerController with BlockConfigMixin, PlayerVolumeMixin {
     return 1.0;
   }
 
-  Future<void> _applyVideoOutputSize() async {
-    final ctr = _videoController;
-    if (ctr == null) return;
+  ({int width, int height})? _resolveTargetSurfaceSize() {
     final params = _videoPlayerController?.state.videoParams;
     var srcW = Platform.isWindows
         ? params?.dw
@@ -1357,7 +1509,18 @@ class PlPlayerController with BlockConfigMixin, PlayerVolumeMixin {
     var srcH = Platform.isWindows
         ? params?.dh
         : _intProp('video-out-params/dh');
-    if (srcW == null || srcH == null || srcW < 1 || srcH < 1) return;
+    if (srcW == null || srcH == null || srcW < 1 || srcH < 1) {
+      final state = _videoPlayerController?.state;
+      srcW = (state != null && state.width > 0) ? state.width : width;
+      srcH = (state != null && state.height > 0) ? state.height : height;
+    }
+    if (srcW == null || srcH == null || srcW < 1 || srcH < 1) {
+      if ((_appliedSurfaceWidth ?? 0) >= 2 &&
+          (_appliedSurfaceHeight ?? 0) >= 2) {
+        return (width: _appliedSurfaceWidth!, height: _appliedSurfaceHeight!);
+      }
+      return null;
+    }
     final rotate = Platform.isWindows
         ? params?.rotate
         : _intProp('video-out-params/rotate');
@@ -1371,8 +1534,16 @@ class PlPlayerController with BlockConfigMixin, PlayerVolumeMixin {
       return r < 2 ? 2 : r;
     }
 
-    final w = even(srcW * scale);
-    final h = even(srcH * scale);
+    return (width: even(srcW * scale), height: even(srcH * scale));
+  }
+
+  Future<void> _applyVideoOutputSize() async {
+    final ctr = _videoController;
+    if (ctr == null) return;
+    final target = _resolveTargetSurfaceSize();
+    if (target == null) return;
+    final w = target.width;
+    final h = target.height;
     if (_appliedSurfaceWidth == w && _appliedSurfaceHeight == h) {
       return;
     }
@@ -1388,15 +1559,94 @@ class PlPlayerController with BlockConfigMixin, PlayerVolumeMixin {
     }
   }
 
+  Future<void> _rebindVideoSurface() async {
+    final ctr = _videoController;
+    if (ctr == null) return;
+    final target = _resolveTargetSurfaceSize();
+    if (target == null) return;
+    final w = target.width;
+    final h = target.height;
+    final shrinkW = w == 2 && h == 2 ? 4 : 2;
+    const shrinkH = 2;
+    try {
+      // Wait for the native worker to publish the tiny placeholder texture
+      // before restoring full resolution so detached SetSize threads never race
+      // and the old 4-slot mailbox is freed before allocating the new one.
+      final shrunk = Completer<void>();
+      void onUpdate() {
+        final rect = ctr.rect.value;
+        if (!shrunk.isCompleted &&
+            rect != null &&
+            rect.width.round() == shrinkW &&
+            rect.height.round() == shrinkH) {
+          shrunk.complete();
+        }
+      }
+
+      ctr.rect.addListener(onUpdate);
+      try {
+        final step1 = ctr.setSize(width: shrinkW, height: shrinkH);
+        if (step1 != null) await step1;
+        await shrunk.future.timeout(
+          const Duration(milliseconds: 200),
+          onTimeout: () {},
+        );
+      } finally {
+        ctr.rect.removeListener(onUpdate);
+      }
+      if (!identical(ctr, _videoController) || _playerCount == 0) return;
+      _appliedSurfaceWidth = null;
+      _appliedSurfaceHeight = null;
+      final step2 = ctr.setSize(width: w, height: h);
+      if (step2 != null) await step2;
+      if (identical(ctr, _videoController)) {
+        _appliedSurfaceWidth = w;
+        _appliedSurfaceHeight = h;
+      }
+    } catch (error, stack) {
+      Utils.reportError('video surface rebind failed: $error', stack);
+    }
+  }
+
+  Future<void> retryPlayback() async {
+    if (_reconnecting || _processing || !dataStatus.error || isFileSource || isLive) {
+      return;
+    }
+    final epoch = _sourceEpoch;
+    _reconnectAttempts = 0;
+    _lastReconnectAt = DateTime.fromMillisecondsSinceEpoch(0);
+    _userPaused = false;
+    _reconnecting = true;
+    dataStatus.value = DataStatus.loading;
+    try {
+      await (refreshPlayUrl() ?? refreshPlayer());
+      if (epoch == _sourceEpoch) dataStatus.value = DataStatus.loaded;
+    } catch (error, stack) {
+      if (epoch == _sourceEpoch) dataStatus.value = DataStatus.error;
+      Utils.reportError('playback retry failed: $error', stack);
+    } finally {
+      if (epoch == _sourceEpoch) _reconnecting = false;
+    }
+  }
+
   // 网络断连自动重连（含多次尝试）
-  void _scheduleReconnect() {
+  void _scheduleReconnect({bool forceRefreshUrl = false}) {
+    if (isFileSource || dataStatus.error) return;
+    if (forceRefreshUrl) {
+      _forceRefreshUrl = true;
+    }
     if (_reconnecting) return;
     final now = DateTime.now();
-    if (now.difference(_lastReconnectAt) < _reconnectCooldown) return;
-    _lastReconnectAt = now;
+    final cooldown = forceRefreshUrl
+        ? const Duration(seconds: 6)
+        : _reconnectCooldown;
+    final since = now.difference(_lastReconnectAt);
+    final remaining = since.isNegative ? Duration.zero : cooldown - since;
+    if (remaining > Duration.zero && !forceRefreshUrl) return;
     _reconnecting = true;
-    _reconnectAttempts = 0;
-    _tryReconnect();
+    // An open failure may fire only once during cooldown. Defer it instead
+    // of dropping it. Duplicate log/error events share this same attempt.
+    unawaited(_tryReconnect(remaining));
   }
 
   // 读取 mpv 属性（判定/诊断用）。读不到返回 null。
@@ -1418,83 +1668,80 @@ class PlPlayerController with BlockConfigMixin, PlayerVolumeMixin {
     return raw == null ? null : int.tryParse(raw);
   }
 
-  /// 给 mpv 发一条命令（自愈用）。失败/播放器已释放时静默忽略。
-  ///
-  /// 与 [setProperty] 的分工：这里只用于**命令**（如 `audio-reload`），
-  /// 属性读写走 `_mpvProp` / [setProperty]。
-  void _mpvCommand(List<String> args) {
-    final player = _videoPlayerController;
-    if (player is! NativePlayer) return;
-    try {
-      unawaited(player.command(args));
-    } catch (_) {
-      // 播放器已释放等
-    }
-  }
-
-  /// 音频输出停摆时的最轻恢复：让 mpv 重建音频输出（AO）。
-  void _reloadAudioOutput() {
-    final player = _videoPlayerController;
-    if (player is NativePlayer) {
-      try {
-        final device = _mpvProp('audio-device');
-        player
-          ..setProperty(
-            'audio-device',
-            (device == null || device.isEmpty) ? 'auto' : device,
-          )
-          ..setProperty('aid', 'no');
-        _mpvCommand(const ['ao-reload']);
-      } catch (_) {}
-      Future.delayed(const Duration(milliseconds: 100), () {
-        if (_playerCount == 0) return;
-        try {
-          final device = _mpvProp('audio-device');
-          player
-            ..setProperty(
-              'audio-device',
-              (device == null || device.isEmpty) ? 'auto' : device,
-            )
-            ..setProperty('aid', 'auto');
-          _mpvCommand(const ['ao-reload']);
-        } catch (_) {}
-      });
-    }
-  }
-
-  Future<void> _tryReconnect() async {
+  Future<void> _tryReconnect(Duration remaining) async {
     if (_playerCount == 0) {
       _reconnecting = false;
       return;
     }
-    _reconnectAttempts++;
-    // 播放已恢复则不再继续。注意不能只看 playerStatus.isPlaying：画面冻结时
-    // 音频照常播放、状态仍是 playing，旧写法会把这类重连直接丢弃（等于完全
-    // 放弃自愈）。这里要求「画面也在推进」才算恢复。
-    // 自愈重开正在进行：它自己会把播放拉起来，这里再插一次 open 只会互相
-    // 打断（确认窗口 4s→12s 后这段重合时间明显变长，更容易撞上）。
-    // 让出这一次并清旗标，之后仍可再重连。
-    if (playerStatus.isPlaying && !isBuffering.value) {
-      _reconnecting = false;
-      return;
-    }
-    // 前两次快速重连（从当前进度续播，仅重开当前 URL）
-    if (_reconnectAttempts <= 2) {
-      await Future.delayed(const Duration(milliseconds: 1500));
-      if (_playerCount == 0) {
-        _reconnecting = false;
+    final epoch = _sourceEpoch;
+    final framesBefore = Platform.isWindows ? _probe?.frames() : null;
+    try {
+      const debounce = Duration(milliseconds: 1500);
+      await Future.delayed(remaining > debounce ? remaining : debounce);
+      if (_playerCount == 0 || epoch != _sourceEpoch || _userPaused) {
         return;
       }
-      refreshPlayer();
-      _reconnecting = false;
-      return;
+      if (_processing) return;
+      // 播放已恢复则不再继续。注意不能只看 playerStatus.isPlaying：双流 DASH
+      // 视频轨断流/403 时音频仍可凭缓冲继续播放、状态仍是 playing；必须确认
+      // 视频提交帧数在这 1.5s 内确实还在推进（或当前处于纯听视频模式）才算恢复。
+      if (!_forceRefreshUrl &&
+          !_sawHttpExpiredError &&
+          playerStatus.isPlaying &&
+          !isBuffering.value) {
+        final player = _videoPlayerController;
+        final needsVideoProgress =
+            Platform.isWindows && player != null && _hasVideoTrack(player);
+        if (!needsVideoProgress) {
+          _reconnectAttempts = 0;
+          return;
+        }
+        final framesNow = _probe?.frames();
+        if (framesBefore != null &&
+            framesNow != null &&
+            framesNow.submitted > framesBefore.submitted) {
+          _reconnectAttempts = 0;
+          return;
+        }
+      }
+      _lastReconnectAt = DateTime.now();
+      if (!isLive && _reconnectAttempts >= 3) {
+        _forceRefreshUrl = false;
+        _sawHttpExpiredError = false;
+        dataStatus.value = DataStatus.error;
+        isBuffering.value = false;
+        SmartDialog.showToast('视频线路连续连接失败，请切换 CDN 或稍后重试');
+        return;
+      }
+      _reconnectAttempts++;
+      final shouldRefreshUrl =
+          !isLive && (_forceRefreshUrl || _sawHttpExpiredError || _reconnectAttempts > 2);
+      Utils.reportError(
+        'playback reconnect: attempt=$_reconnectAttempts '
+        'refreshUrl=$shouldRefreshUrl expired=$_sawHttpExpiredError',
+        null,
+      );
+      if (shouldRefreshUrl) {
+        _forceRefreshUrl = false;
+        _sawHttpExpiredError = false;
+        final reload = refreshPlayUrl();
+        if (reload != null) {
+          await reload;
+          return;
+        }
+      }
+      await refreshPlayer();
+    } catch (error, stack) {
+      if (epoch == _sourceEpoch && !isLive) {
+        dataStatus.value = DataStatus.error;
+        isBuffering.value = false;
+      }
+      Utils.reportError('playback reconnect failed: $error', stack);
+    } finally {
+      if (epoch == _sourceEpoch) {
+        _reconnecting = false;
+      }
     }
-    // 快速重连无效 → 让当前视频页重新拉取播放链接（CDN URL 可能已失效），
-    // 由 queryVideoUrl → setDataSource 在现有播放器实例上换源续播。
-    // 不再手动 dispose/重建 mpv：与异步返回的 queryVideoUrl 存在竞态
-    // （双播放器互相覆盖，泄漏 mpv/ANGLE/D3D 资源并导致画面冻结）。
-    await refreshPlayUrl();
-    _reconnecting = false;
   }
 
   // 开始播放
@@ -1605,7 +1852,7 @@ class PlPlayerController with BlockConfigMixin, PlayerVolumeMixin {
           'hwdec-current=${hwdec.isEmpty ? '(empty = software)' : hwdec} '
           '-> ${isHardware ? 'HARDWARE decoding' : 'SOFTWARE decoding'} '
           'decoder-drops=${countOf('decoder-frame-drop-count')} '
-          'vo-drops=${countOf('vo-drop-frame-count')} '
+          'vo-drops=${countOf('frame-drop-count')} '
           'vo-delayed=${countOf('vo-delayed-frame-count')}',
           null,
         );
@@ -1621,6 +1868,13 @@ class PlPlayerController with BlockConfigMixin, PlayerVolumeMixin {
       ..removeListener(_onMemoryPressureChanged)
       ..addListener(_onMemoryPressureChanged);
     final stream = player.stream;
+    if (Platform.isWindows) {
+      _probe = WindowsPlaybackProbe(player);
+      _healthTimer = Timer.periodic(
+        const Duration(seconds: 2),
+        (_) => _checkPlayback(player),
+      );
+    }
     // mpv 日志转存到 crash log 的条数上限（每个播放器实例）。
     var mpvLogCount = 0;
     _subscriptions = [
@@ -1673,6 +1927,7 @@ class PlPlayerController with BlockConfigMixin, PlayerVolumeMixin {
 
       /// playing
       stream.playing.listen((bool playing) {
+        _resetHealth();
         if (playing) {
           _stopWakeLockTimer();
           playerStatus.value = .playing;
@@ -1680,10 +1935,15 @@ class PlPlayerController with BlockConfigMixin, PlayerVolumeMixin {
           WindowController.instance.setPlaybackKeepAlive(true);
           WakelockPlus.enable();
           _reportDecodeState(player);
-          // ARM64 修改版：播放成功恢复，重置重连冷却/计数，允许下次断流重新计时。
-          _reconnecting = false;
-          _reconnectAttempts = 0;
-          _lastReconnectAt = DateTime.fromMillisecondsSinceEpoch(0);
+          // Do not reset _reconnectAttempts here: opening a broken/expired
+          // dual-stream EDL fires playing=true as soon as buffered audio starts,
+          // before video packets fail. _checkPlayback resets it once video
+          // frames actually advance.
+          if (!Platform.isWindows) {
+            _reconnecting = false;
+            _reconnectAttempts = 0;
+            _lastReconnectAt = DateTime.fromMillisecondsSinceEpoch(0);
+          }
           if (_isAutoEnterPip) {
             if (_isCurrVideoPage) {
               enterPip(autoEnter: true);
@@ -1750,23 +2010,30 @@ class PlPlayerController with BlockConfigMixin, PlayerVolumeMixin {
         buffered.value = buffer.inSeconds;
       }),
       stream.buffering.listen((bool buffering) {
+        if (buffering) _resetHealth();
+        if (!buffering) _bufferingWatchdog.reset();
         isBuffering.value = buffering;
         _updatePlaybackState();
       }),
       stream.log.listen(((PlayerLog log) {
         if (log.level == 'error' || log.level == 'fatal') {
           final logMsg = '${log.prefix}: ${log.text}';
+          if (!isFileSource && _isHttpExpiredError(logMsg)) {
+            _sawHttpExpiredError = true;
+            _scheduleReconnect(forceRefreshUrl: true);
+            return;
+          }
           // 网络断连类错误也走自动重连（log 通道前缀可能是 ffmpeg: tls: IO error）
           if (_isNetworkResetError(logMsg)) {
             _scheduleReconnect();
             return;
           }
-          if (_isAudioError(logMsg)) {
-            _onAudioStreamError(logMsg);
+          if (Platform.isWindows && _isAudioError(logMsg)) {
+            unawaited(_repairPlayback(player, PlaybackFault.audio, logMsg));
             return;
           }
-          if (logMsg.contains('EDL: Could not open source file')) {
-            _scheduleReconnect();
+          if (_isStreamOpenError(logMsg)) {
+            _scheduleReconnect(forceRefreshUrl: !isLive);
             return;
           }
           Utils.reportError(
@@ -1790,38 +2057,19 @@ class PlPlayerController with BlockConfigMixin, PlayerVolumeMixin {
           }
           return;
         }
-        if (event.startsWith("Failed to open https://") ||
-            event.startsWith("Can not open external file https://") ||
-            //tcp: ffurl_read returned 0xdfb9b0bb
-            //tcp: ffurl_read returned 0xffffff99
-            event.startsWith('tcp: ffurl_read returned ')) {
-          EasyThrottle.throttle(
-            'controllerStream.error.listen',
-            const Duration(milliseconds: 10000),
-            () {
-              Future.delayed(const Duration(milliseconds: 3000), () {
-                // if (kDebugMode) {
-                //   debugPrint("isBuffering.value: ${isBuffering.value}");
-                // }
-                // if (kDebugMode) {
-                //   debugPrint("_buffered.value: ${_buffered.value}");
-                // }
-                if (isBuffering.value && buffered.value == 0) {
-                  SmartDialog.showToast(
-                    '视频链接打开失败，重试中',
-                    displayTime: const Duration(milliseconds: 500),
-                  );
-                  refreshPlayer();
-                }
-              });
-            },
-          );
+        if (!isFileSource && _isHttpExpiredError(event)) {
+          _sawHttpExpiredError = true;
+          _scheduleReconnect(forceRefreshUrl: true);
+          return;
+        }
+        if (_isStreamOpenError(event)) {
+          _scheduleReconnect(forceRefreshUrl: true);
         } else if (_isNetworkResetError(event)) {
           // 播放中途网络连接被重置（WSAECONNRESET），从当前进度自动重连续播，
           // 避免播放器卡死。10 秒节流防止频繁重连风暴。
           _scheduleReconnect();
-        } else if (_isAudioError(event)) {
-          _onAudioStreamError(event);
+        } else if (Platform.isWindows && _isAudioError(event)) {
+          unawaited(_repairPlayback(player, PlaybackFault.audio, event));
         } else if (event.startsWith('Could not open codec')) {
           SmartDialog.showToast('无法加载解码器, $event，可能会切换至软解');
         } else if (!onlyPlayAudio.value) {
@@ -1842,6 +2090,11 @@ class PlPlayerController with BlockConfigMixin, PlayerVolumeMixin {
 
   /// 移除事件监听
   void _removeListeners() {
+    _healthTimer?.cancel();
+    _healthTimer = null;
+    _probe?.dispose();
+    _probe = null;
+    _resetHealth();
     MemoryPressureMonitor.instance.listenable.removeListener(
       _onMemoryPressureChanged,
     );
@@ -1918,6 +2171,7 @@ class PlPlayerController with BlockConfigMixin, PlayerVolumeMixin {
 
     danmakuController?.clear();
     try {
+      _resetHealth();
       await _videoPlayerController?.seek(position);
       _updatePlaybackState(position: position);
     } catch (e) {
@@ -1951,6 +2205,7 @@ class PlPlayerController with BlockConfigMixin, PlayerVolumeMixin {
   /// 播放视频
   Future<void> play({bool repeat = false, bool hideControls = true}) async {
     if (_playerCount == 0) return;
+    _userPaused = false;
     // 播放时自动隐藏控制条
     if (hideControls) controls = false;
     // repeat为true，将从头播放
@@ -1968,6 +2223,7 @@ class PlPlayerController with BlockConfigMixin, PlayerVolumeMixin {
 
   /// 暂停播放
   Future<void> pause({bool notify = true, bool isInterrupt = false}) async {
+    _userPaused = true;
     await _videoPlayerController?.pause();
     playerStatus.value = PlayerStatus.paused;
 
@@ -2105,6 +2361,19 @@ class PlPlayerController with BlockConfigMixin, PlayerVolumeMixin {
   bool get isCompleted =>
       videoPlayerController!.state.completed ||
       durationInMilliseconds - positionInMilliseconds <= 50;
+
+  void toggleDanmaku() {
+    final newVal = !enableShowDanmakuAdaptive.value;
+    enableShowDanmakuAdaptive.value = newVal;
+    if (!tempPlayerConf) {
+      setting.put(
+        isLive
+            ? SettingBoxKey.enableShowLiveDanmaku
+            : SettingBoxKey.enableShowDanmaku,
+        newVal,
+      );
+    }
+  }
 
   // 双击播放、暂停
   // ARM64 修改版：改走本控制器自己的 play()/pause()，而不是直接对 media_kit

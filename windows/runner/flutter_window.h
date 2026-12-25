@@ -6,7 +6,6 @@
 
 #include <memory>
 
-#include "smtc_controller.h"
 #include "win32_window.h"
 
 #include <flutter/method_channel.h>
@@ -27,8 +26,10 @@ class FlutterWindow : public Win32Window {
                          LPARAM const lparam) noexcept override;
 
  private:
-  static constexpr UINT_PTR kPlaybackKeepAliveTimerId = 1;
-  static constexpr UINT kPlaybackKeepAliveIntervalMs = 16;
+  static constexpr UINT_PTR kPlaybackKeepAliveTimerId = 0x504C;
+  // Texture marks drive normal playback. Only nudge a sleeping compositor.
+  static constexpr UINT kPlaybackKeepAliveIntervalMs = 250;
+  bool playback_timer_resolution_ = false;
 
   void UpdatePlaybackKeepAliveTimer();
 
@@ -39,7 +40,6 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
 
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> window_sync_channel_;
-  piliplus::SmtcController smtc_controller_;
   bool playback_keepalive_ = false;
   bool keepalive_timer_active_ = false;
 };
